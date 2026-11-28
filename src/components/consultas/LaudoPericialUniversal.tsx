@@ -5985,10 +5985,10 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
     // E24: BDVII - Base de Dados de Veículos Indenizados Integralmente
     case 'E24': {
       const positivo = Boolean(dados.positivo || dados.consta_indenizacao || dados.status === 'POSITIVO');
-      const entidade = dados.bloco01_entidade || dados.bloco01Entidade || null;
-      const sinistro = dados.bloco02_sinistro || dados.bloco02Sinistro || null;
-      const segurado = dados.bloco03_segurado || dados.bloco03Segurado || null;
-      const veiculo = dados.bloco04_veiculo || dados.bloco04Veiculo || null;
+      const entidade = dados.dados_entidade_filiada || dados.dadosEntidadeFiliada || dados.bloco01_entidade || dados.bloco01Entidade || null;
+      const sinistro = dados.dados_sinistro || dados.dadosSinistro || dados.bloco02_sinistro || dados.bloco02Sinistro || null;
+      const segurado = dados.dados_segurado || dados.dadosSegurado || dados.bloco03_segurado || dados.bloco03Segurado || null;
+      const veiculo = dados.dados_veiculo || dados.dadosVeiculo || dados.bloco04_veiculo || dados.bloco04Veiculo || null;
 
       return (
         <div className="space-y-4">
@@ -6025,10 +6025,9 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
                     positivo ? 'text-rose-800' : 'text-emerald-800'
                   }`}
                 >
-                  {dados.mensagem ||
-                    (positivo
-                      ? 'Consta registro de Sinistro com Indenização Integral vinculado à transferência dominial para Seguradora Não-Vida.'
-                      : 'Nenhum registro de sinistro com indenização integral localizado no histórico dominial do veículo.')}
+                  {positivo
+                    ? 'Consta registro de Sinistro com Indenização Integral (BDVII).'
+                    : (dados.mensagem || 'Nenhum registro de sinistro com indenização integral (BDVII) localizado.')}
                 </p>
               </div>
             </div>
@@ -6046,13 +6045,13 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
 
           {positivo && (
             <>
-              {/* BLOCO 01 — DADOS DA ENTIDADE (Apenas 3 campos) */}
+              {/* Dados da Entidade Filiada */}
               <div className="border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 bg-white shadow-xs print:border print:p-4 print:break-inside-avoid">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                   <div className="flex items-center space-x-2">
                     <Building className="w-4 h-4 text-rose-600" />
                     <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                      Bloco 01 — Dados da Entidade
+                      {entidade?.titulo || 'Dados da Entidade Filiada'}
                     </span>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-50 text-rose-800 border border-rose-200">
@@ -6082,13 +6081,13 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
                 </div>
               </div>
 
-              {/* BLOCO 02 — DADOS DO SINISTRO */}
+              {/* Dados do sinistro */}
               <div className="border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 bg-white shadow-xs print:border print:p-4 print:break-inside-avoid">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                   <div className="flex items-center space-x-2">
                     <AlertTriangle className="w-4 h-4 text-amber-600" />
                     <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                      Bloco 02 — Dados do Sinistro
+                      {sinistro?.titulo || 'Dados do sinistro'}
                     </span>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
@@ -6130,13 +6129,13 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
                 </div>
               </div>
 
-              {/* BLOCO 03 — DADOS DO SEGURADO */}
+              {/* Dados do Segurado */}
               <div className="border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 bg-white shadow-xs print:border print:p-4 print:break-inside-avoid">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                   <div className="flex items-center space-x-2">
                     <User className="w-4 h-4 text-blue-600" />
                     <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                      Bloco 03 — Dados do Segurado
+                      {segurado?.titulo || 'Dados do Segurado'}
                     </span>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200">
@@ -6168,13 +6167,13 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
             </>
           )}
 
-          {/* BLOCO 04 — DADOS DO VEÍCULO */}
+          {/* Dados do Veículo */}
           <div className="border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 bg-white shadow-xs print:border print:p-4 print:break-inside-avoid">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center space-x-2">
                 <Car className="w-4 h-4 text-slate-700" />
                 <span className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  Bloco 04 — Dados do Veículo
+                  {veiculo?.titulo || 'Dados do Veículo'}
                 </span>
               </div>
               <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">

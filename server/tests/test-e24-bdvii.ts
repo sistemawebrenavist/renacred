@@ -56,25 +56,28 @@ async function runTests() {
     positivo: true,
     status: 'POSITIVO',
     mensagem: 'Consta registro de Sinistro com Indenização Integral (BDVII).',
-    bloco01Entidade: {
+    dadosEntidadeFiliada: {
+      titulo: 'Dados da Entidade Filiada',
       entidade: 'ZURICH MINAS BRASIL SEGUROS S.A.',
       cnpj: formatarCnpj('17197385007800'),
       codigoSusep: '05495'
     },
-    bloco02Sinistro: {
+    dadosSinistro: {
+      titulo: 'Dados do sinistro',
       ramo: 'Automóvel',
       tipoSeguro: 'Compreensivo',
       status: 'Sinistro Indenizado Integralmente',
       dataSinistro: '09/04/2017',
-      dataPosseSeguradora: '09/05/2017',
       cidadeUf: 'CURITIBA / PR'
     },
-    bloco03Segurado: {
+    dadosSegurado: {
+      titulo: 'Dados do Segurado',
       nomeCompleto: nomeMask,
       tipoDocumento: docPf.tipoDocumento,
       documento: docPf.documentoMascarado
     },
-    bloco04Veiculo: {
+    dadosVeiculo: {
+      titulo: 'Dados do Veículo',
       placa: 'AZZ2H58',
       chassi: '3GNCJ8EW8FL180529',
       renavam: '01065445676',
@@ -89,10 +92,17 @@ async function runTests() {
   }, 'AZZ2H58');
 
   assert.strictEqual(normalized.totalRegistros, 1);
-  assert.strictEqual(normalized.dados.bloco01_entidade.codigo_susep, '05495');
-  assert.strictEqual(normalized.dados.bloco02_sinistro.data_sinistro, '09/04/2017');
-  assert.strictEqual(normalized.dados.bloco03_segurado.documento, '246.***.***-**');
-  console.log('6. Normalizer E24 (4 Blocos): OK');
+  assert.strictEqual(normalized.dados.mensagem, 'Consta registro de Sinistro com Indenização Integral (BDVII).');
+  assert.strictEqual(normalized.dados.dados_entidade_filiada.titulo, 'Dados da Entidade Filiada');
+  assert.strictEqual(normalized.dados.dados_entidade_filiada.codigo_susep, '05495');
+  assert.strictEqual(normalized.dados.dados_sinistro.titulo, 'Dados do sinistro');
+  assert.strictEqual(normalized.dados.dados_sinistro.data_sinistro, '09/04/2017');
+  assert.strictEqual((normalized.dados.dados_sinistro as any).data_posse_seguradora, undefined);
+  assert.strictEqual(normalized.dados.dados_segurado.titulo, 'Dados do Segurado');
+  assert.strictEqual(normalized.dados.dados_segurado.documento, '246.***.***-**');
+  assert.strictEqual(normalized.dados.dados_veiculo.titulo, 'Dados do Veículo');
+  assert.strictEqual((normalized.dados.metadados as any).total_proprietarios_analisados, undefined);
+  console.log('6. Normalizer E24 (Sem palavra bloco, títulos exatos e sem campos proibidos): OK');
 
   console.log('\n✅ TODOS OS TESTES E24 BDVII PASSARAM COM SUCESSO!');
 }

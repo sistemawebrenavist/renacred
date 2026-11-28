@@ -1989,55 +1989,61 @@ export function normalizeE24(raw: any, query?: string): NormalizedResult {
   const placa = String(raw?.placa || query || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   const positivo = Boolean(raw?.positivo);
 
+  const ent = raw?.dadosEntidadeFiliada || raw?.bloco01Entidade || null;
+  const sin = raw?.dadosSinistro || raw?.bloco02Sinistro || null;
+  const seg = raw?.dadosSegurado || raw?.bloco03Segurado || null;
+  const vei = raw?.dadosVeiculo || raw?.bloco04Veiculo || null;
+
   const dados = {
     placa,
     positivo,
     status: positivo ? 'POSITIVO' : 'NEGATIVO',
     consta_indenizacao: positivo,
-    mensagem: raw?.mensagem || (positivo
+    mensagem: positivo
       ? 'Consta registro de Sinistro com Indenização Integral (BDVII).'
-      : 'Nenhum registro de sinistro com indenização integral localizado.'),
-    bloco01_entidade: raw?.bloco01Entidade
+      : (raw?.mensagem || 'Nenhum registro de sinistro com indenização integral (BDVII) localizado.'),
+    dados_entidade_filiada: ent
       ? {
-          entidade: raw.bloco01Entidade.entidade,
-          razao_social: raw.bloco01Entidade.entidade,
-          cnpj: raw.bloco01Entidade.cnpj,
-          codigo_susep: raw.bloco01Entidade.codigoSusep
+          titulo: ent.titulo || 'Dados da Entidade Filiada',
+          entidade: ent.entidade,
+          cnpj: ent.cnpj,
+          codigo_susep: ent.codigoSusep
         }
       : null,
-    bloco02_sinistro: raw?.bloco02Sinistro
+    dados_sinistro: sin
       ? {
-          ramo: raw.bloco02Sinistro.ramo,
-          tipo_seguro: raw.bloco02Sinistro.tipoSeguro,
-          status: raw.bloco02Sinistro.status,
-          data_sinistro: raw.bloco02Sinistro.dataSinistro,
-          data_posse_seguradora: raw.bloco02Sinistro.dataPosseSeguradora,
-          cidade_uf: raw.bloco02Sinistro.cidadeUf
+          titulo: sin.titulo || 'Dados do sinistro',
+          ramo: sin.ramo,
+          tipo_seguro: sin.tipoSeguro,
+          status: sin.status,
+          data_sinistro: sin.dataSinistro,
+          cidade_uf: sin.cidadeUf
         }
       : null,
-    bloco03_segurado: raw?.bloco03Segurado
+    dados_segurado: seg
       ? {
-          nome_completo: raw.bloco03Segurado.nomeCompleto,
-          tipo_documento: raw.bloco03Segurado.tipoDocumento,
-          documento: raw.bloco03Segurado.documento
+          titulo: seg.titulo || 'Dados do Segurado',
+          nome_completo: seg.nomeCompleto,
+          tipo_documento: seg.tipoDocumento,
+          documento: seg.documento
         }
       : null,
-    bloco04_veiculo: raw?.bloco04Veiculo
+    dados_veiculo: vei
       ? {
-          placa: raw.bloco04Veiculo.placa,
-          chassi: raw.bloco04Veiculo.chassi,
-          renavam: raw.bloco04Veiculo.renavam,
-          marca: raw.bloco04Veiculo.marca,
-          modelo: raw.bloco04Veiculo.modelo,
-          ano_fabricacao: raw.bloco04Veiculo.anoFabricacao,
-          ano_modelo: raw.bloco04Veiculo.anoModelo,
-          cor: raw.bloco04Veiculo.cor,
-          fipe: raw.bloco04Veiculo.fipe,
-          valor: raw.bloco04Veiculo.valor
+          titulo: vei.titulo || 'Dados do Veículo',
+          placa: vei.placa,
+          chassi: vei.chassi,
+          renavam: vei.renavam,
+          marca: vei.marca,
+          modelo: vei.modelo,
+          ano_fabricacao: vei.anoFabricacao,
+          ano_modelo: vei.anoModelo,
+          cor: vei.cor,
+          fipe: vei.fipe,
+          valor: vei.valor
         }
       : null,
     metadados: {
-      total_proprietarios_analisados: raw?.metadados?.totalProprietariosAnalisados ?? 0,
       consultado_em: raw?.metadados?.consultadoEm || new Date().toISOString()
     }
   };

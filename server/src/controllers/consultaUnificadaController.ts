@@ -355,6 +355,12 @@ export const executarConsultaWeb = async (req: any, res: Response) => {
       dados: result.normalized.dados || resultDataToSave
     };
 
+    // Para E24 (BDVII): remover campos internos provedor_utilizado e custo_debitado do retorno ao cliente
+    if (product.code === 'E24') {
+      delete responsePayload.provedor_utilizado;
+      delete responsePayload.custo_debitado;
+    }
+
     // Para E23: expor blocos nativos de CNH/RENACH diretamente na raiz do payload (compatibilidade 1:1)
     if (product.code === 'E23') {
       const rawApi = result.normalized.dados?._rawApi || result.raw;
@@ -747,6 +753,12 @@ export const executarConsultaApiV1 = async (req: any, res: Response) => {
       ...(mensagemRetorno ? { mensagem: mensagemRetorno } : {}),
       dados: result.normalized.dados || resultDataToSave
     };
+
+    // Para E24 (BDVII): remover campos internos provedor_utilizado e custo_debitado do retorno ao cliente
+    if (product.code === 'E24') {
+      delete responsePayload.provedor_utilizado;
+      delete responsePayload.custo_debitado;
+    }
 
     // Para E23: expor blocos nativos de CNH/RENACH diretamente na raiz do payload (compatibilidade 1:1)
     if (product.code === 'E23') {

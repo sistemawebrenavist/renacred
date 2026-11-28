@@ -11,7 +11,6 @@ import {
   mascararNomeSegurado,
   mascararDocumentoSegurado,
   parseDataFlexivel,
-  formatarDataBR,
   calcularDataSinistro30DiasAntes
 } from '../utils/susepHelper';
 
@@ -32,25 +31,28 @@ export interface E24BdviiResult {
   fonteHistorico: 'BASE_INTERNA_RENACRED' | 'API_HISTORICO_PROPRIETARIO';
   custoInternoTotal: number;
   mensagem: string;
-  bloco01Entidade: {
+  dadosEntidadeFiliada: {
+    titulo: string;
     entidade: string;
     cnpj: string;
     codigoSusep: string;
   } | null;
-  bloco02Sinistro: {
+  dadosSinistro: {
+    titulo: string;
     ramo: string;
     tipoSeguro: string;
     status: string;
     dataSinistro: string;
-    dataPosseSeguradora: string | null;
     cidadeUf: string;
   } | null;
-  bloco03Segurado: {
+  dadosSegurado: {
+    titulo: string;
     nomeCompleto: string;
     tipoDocumento: 'CPF' | 'CNPJ' | 'NÃO INFORMADO';
     documento: string;
   } | null;
-  bloco04Veiculo: {
+  dadosVeiculo: {
+    titulo: string;
     placa: string;
     chassi: string;
     renavam: string;
@@ -63,8 +65,6 @@ export interface E24BdviiResult {
     valor: string;
   };
   metadados: {
-    totalProprietariosAnalisados: number;
-    cnaeSeguradora?: string | null;
     consultadoEm: string;
   };
 }
@@ -189,7 +189,7 @@ async function consultarHistoricoApiExterna(placaLimpa: string): Promise<{
   const apiUrl = process.env.FETCHBRASIL_API_URL || 'https://api.fetchbrasil.pro';
   const token = process.env.FETCHBRASIL_API_TOKEN || 'FB-2414-FE5E-D56B-F396';
 
-  logger.info(`[E24 BDVII] Sem registro interno para ${placaLimpa}. Consultando API externa historico_proprietario...`);
+  logger.info(`[E24 BDVII] Acionando API externa historico_proprietario para ${placaLimpa}...`);
 
   const response = await axios.get(apiUrl, {
     params: {
@@ -245,27 +245,58 @@ async function consultarHistoricoApiExterna(placaLimpa: string): Promise<{
 }
 
 /**
- * Ordena cronologicamente (do mais antigo para o mais recente) e unifica posses consecutivas do mesmo documento.
- * Isso evita que múltiplos licenciamentos anuais da mesma seguradora (ex: 2017, 2018, 2019) quebrem a identificação do titular anterior.
+ * Ordena cronologicamente (do mais antigo para o mais recente) e unifica posses.
+ * Regra anti-ruído DETRAN_HISTORICO: se um mesmo documento já possui registro com dataMovimentacao real,
+ * registros legados desse documento com dataMovimentacao=null (licenciamentos anuais sem dia/mês) são absorvidos
+ * sem deslocar a linha do tempo cronológica.
  */
 function construirLinhaDoTempoCronologica(lista: ProprietarioCronologico[]): ProprietarioCronologico[] {
-  const ordenada = [...lista].sort((a, b) => {
+  // 1. Coletar documentos que possuem pelo menos 1 registro com data exata de movimentação
+  const docsComDataExata = new Set<string>();
+  const melhoresDadosPorDoc = new Map<string, { nome: string | null; municipio: string | null; uf: string | null }>();
+
+  for (const item of lista) {
+    if (item.dataMovimentacao) {
+      docsComDataExata.add(item.documento);
+    }
+    const atual = melhoresDadosPorDoc.get(item.documento) || { nome: null, municipio: null, uf: null };
+    if (!atual.nome && item.nome) atual.nome = item.nome;
+    if (!atual.municipio && item.municipio) atual.municipio = item.municipio;
+    if (!atual.uf && item.uf) atual.uf = item.uf;
+    melhoresDadosPorDoc.set(item.documento, atual);
+  }
+
+  // 2. Filtrar ruídos sem data exata para documentos que já possuem data exata
+  const filtrada = lista
+    .filter((item) => item.dataMovimentacao !== null || !docsComDataExata.has(item.documento))
+    .map((item) => {
+      const melhor = melhoresDadosPorDoc.get(item.documento);
+      return {
+        ...item,
+        nome: item.nome || melhor?.nome || null,
+        municipio: item.municipio || melhor?.municipio || null,
+        uf: item.uf || melhor?.uf || null
+      };
+    });
+
+  // 3. Ordenar do mais antigo para o mais recente
+  const ordenada = [...filtrada].sort((a, b) => {
     const timeA = a.dataMovimentacao
       ? a.dataMovimentacao.getTime()
-      : (a.ano ? Date.UTC(a.ano, 6, 1) : 0);
+      : (a.ano ? Date.UTC(a.ano, 0, 1) : 0);
     const timeB = b.dataMovimentacao
       ? b.dataMovimentacao.getTime()
-      : (b.ano ? Date.UTC(b.ano, 6, 1) : 0);
+      : (b.ano ? Date.UTC(b.ano, 0, 1) : 0);
 
     if (timeA !== timeB) return timeA - timeB;
     return a.ordemOriginal - b.ordemOriginal;
   });
 
+  // 4. Consolidar posses consecutivas do mesmo documento
   const consolidada: ProprietarioCronologico[] = [];
   for (const item of ordenada) {
     const ultimo = consolidada[consolidada.length - 1];
     if (ultimo && ultimo.documento === item.documento) {
-      // Mescla na mesma posse: mantém a data mais antiga de entrada e preenche campos faltantes
       if (!ultimo.dataMovimentacao && item.dataMovimentacao) {
         ultimo.dataMovimentacao = item.dataMovimentacao;
       } else if (ultimo.dataMovimentacao && item.dataMovimentacao && item.dataMovimentacao < ultimo.dataMovimentacao) {
@@ -281,6 +312,40 @@ function construirLinhaDoTempoCronologica(lista: ProprietarioCronologico[]): Pro
   }
 
   return consolidada;
+}
+
+/**
+ * Varre a linha do tempo cronológica buscando Pessoa Jurídica Seguradora Não-Vida
+ */
+async function detectarSeguradoraNaTimeline(timeline: ProprietarioCronologico[]): Promise<{
+  seguradoraIdx: number;
+  razaoSocial: string | null;
+  codigoSusep: string | null;
+  cnae: string | null;
+}> {
+  for (let i = 0; i < timeline.length; i++) {
+    const prop = timeline[i];
+    if (prop.documento.length !== 14) continue; // Somente Pessoa Jurídica
+
+    const codigoSusep = buscarCodigoSusepPorCnpj(prop.documento);
+    const cnpjInfo = await resolveCnpjRazaoSocial(prop.documento);
+    const razaoResolvida = cnpjInfo.razaoSocial || prop.nome;
+
+    const isCnaeSeg = isCnaeSeguradoraNaoVida(cnpjInfo.cnae, cnpjInfo.cnaeDescricao);
+    const isSusepSeg = codigoSusep !== null;
+    const isNomeSeg = isNomeSeguradora(razaoResolvida);
+
+    if (isCnaeSeg || isSusepSeg || isNomeSeg) {
+      return {
+        seguradoraIdx: i,
+        razaoSocial: razaoResolvida || prop.nome || 'SEGURADORA IDENTIFICADA',
+        codigoSusep,
+        cnae: cnpjInfo.cnae || null
+      };
+    }
+  }
+
+  return { seguradoraIdx: -1, razaoSocial: null, codigoSusep: null, cnae: null };
 }
 
 /**
@@ -327,13 +392,13 @@ async function resolverDadosTitularFallback(docDigits: string): Promise<{
 }
 
 /**
- * Busca dados completos do veículo (Bloco 04) combinando WDAPI + veiculos_base_bin + FIPE Gratuita
+ * Busca dados completos do veículo combinando WDAPI + veiculos_base_bin + FIPE Gratuita
  */
-async function consultarDadosVeiculoBloco04(
+async function consultarDadosVeiculo(
   placaLimpa: string,
   chassiHistorico: string | null,
   renavamHistorico: string | null
-): Promise<E24BdviiResult['bloco04Veiculo']> {
+): Promise<E24BdviiResult['dadosVeiculo']> {
   const wdapiUrl = process.env.WDAPI_URL || 'https://wdapi.com.br/placas';
   const wdapiToken = process.env.WDAPI_TOKEN || 'bede21d087b405a03f93106179672969';
 
@@ -371,7 +436,6 @@ async function consultarDadosVeiculoBloco04(
   let codigoFipe = String(wd.fipe?.dados?.[0]?.codigo_fipe || '').trim();
   let valorFipe = String(wd.fipe?.dados?.[0]?.texto_valor || '').trim();
 
-  // Se não veio valor FIPE na WDAPI, buscar na Tabela FIPE Oficial Gratuita
   if (!valorFipe && marca !== '-' && modelo !== '-') {
     try {
       const modeloFipeAlvo = String(wd.fipe?.dados?.[0]?.texto_modelo || modelo).trim();
@@ -397,6 +461,7 @@ async function consultarDadosVeiculoBloco04(
   }
 
   return {
+    titulo: 'Dados do Veículo',
     placa: placaLimpa,
     chassi: chassi || '-',
     renavam: renavam || '-',
@@ -420,7 +485,7 @@ class E24Service {
       throw new Error('Placa inválida. Informe uma placa no formato AAA0000 ou AAA0A00.');
     }
 
-    // 1. REGRA DE OURO: Somente consultar API externa se não houver registro interno
+    // 1. REGRA DE OURO: Consultar base interna primeiro
     let fonteHistorico: 'BASE_INTERNA_RENACRED' | 'API_HISTORICO_PROPRIETARIO' = 'BASE_INTERNA_RENACRED';
     let custoInternoTotal = 0;
     let chassiHistorico: string | null = null;
@@ -443,67 +508,71 @@ class E24Service {
       custoInternoTotal = 0.17;
     }
 
-    // 2. Ordenar cronologicamente e consolidar posses consecutivas
-    const timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
+    // 2. Disparar consulta de dados do veículo em paralelo
+    const veiculoPromise = consultarDadosVeiculo(placaLimpa, chassiHistorico, renavamHistorico);
 
-    // 3. Disparar consulta de dados do veículo (Bloco 04) em paralelo com varredura de CNPJs
-    const veiculoPromise = consultarDadosVeiculoBloco04(placaLimpa, chassiHistorico, renavamHistorico);
+    // 3. Construir timeline e detectar seguradora
+    let timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
+    let deteccao = await detectarSeguradoraNaTimeline(timeline);
 
-    // 4. Varredura cronológica buscando Pessoa Jurídica Seguradora Não-Vida
-    let seguradoraIdx = -1;
-    let seguradoraRazaoSocial: string | null = null;
-    let seguradoraCodigoSusep: string | null = null;
-    let seguradoraCnae: string | null = null;
+    // 4. Complementação automática: se veio da base interna mas está incompleta (ex: 1 registro legado sem segurado anterior, sem data exata ou sem cidade/UF), busca na API externa e mescla!
+    if (fonteHistorico === 'BASE_INTERNA_RENACRED' && deteccao.seguradoraIdx !== -1) {
+      const segPropTemp = timeline[deteccao.seguradoraIdx];
+      const antPropTemp = deteccao.seguradoraIdx > 0 ? timeline[deteccao.seguradoraIdx - 1] : null;
+      const faltaSegurado = !antPropTemp;
+      const faltaDataExata = !segPropTemp.dataMovimentacao;
+      const faltaCidadeUf = !antPropTemp?.municipio && !antPropTemp?.uf;
 
-    for (let i = 0; i < timeline.length; i++) {
-      const prop = timeline[i];
-      if (prop.documento.length !== 14) continue; // Somente Pessoa Jurídica
-
-      const codigoSusep = buscarCodigoSusepPorCnpj(prop.documento);
-      const cnpjInfo = await resolveCnpjRazaoSocial(prop.documento);
-      const razaoResolvida = cnpjInfo.razaoSocial || prop.nome;
-
-      const isCnaeSeg = isCnaeSeguradoraNaoVida(cnpjInfo.cnae, cnpjInfo.cnaeDescricao);
-      const isSusepSeg = codigoSusep !== null;
-      const isNomeSeg = isNomeSeguradora(razaoResolvida);
-
-      if (isCnaeSeg || isSusepSeg || isNomeSeg) {
-        seguradoraIdx = i;
-        seguradoraRazaoSocial = razaoResolvida || prop.nome || 'SEGURADORA IDENTIFICADA';
-        seguradoraCodigoSusep = codigoSusep;
-        seguradoraCnae = cnpjInfo.cnae || null;
+      if (faltaSegurado || faltaDataExata || faltaCidadeUf) {
         logger.info(
-          `[E24 BDVII] POSITIVO para ${placaLimpa}: Seguradora=${seguradoraRazaoSocial}, CNPJ=${prop.documento}, SUSEP=${codigoSusep || 'N/A'}, CNAE=${cnpjInfo.cnae || 'N/A'}`
+          `[E24 BDVII] Base interna incompleta para ${placaLimpa} (faltaSegurado=${faltaSegurado}, faltaDataExata=${faltaDataExata}, faltaCidadeUf=${faltaCidadeUf}). Complementando via API externa...`
         );
-        break;
+        try {
+          const externo = await consultarHistoricoApiExterna(placaLimpa);
+          proprietariosBrutos = [...proprietariosBrutos, ...externo.proprietarios];
+          if (!chassiHistorico && externo.chassi) chassiHistorico = externo.chassi;
+          if (!renavamHistorico && externo.renavam) renavamHistorico = externo.renavam;
+          fonteHistorico = 'API_HISTORICO_PROPRIETARIO';
+          custoInternoTotal = 0.17;
+
+          timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
+          deteccao = await detectarSeguradoraNaTimeline(timeline);
+        } catch (errComp: any) {
+          logger.warn(`[E24 BDVII] Complementação externa falhou para ${placaLimpa}: ${errComp.message}`);
+        }
       }
     }
 
-    const bloco04Veiculo = await veiculoPromise;
+    const dadosVeiculo = await veiculoPromise;
+    if (dadosVeiculo.chassi === '-' && chassiHistorico) dadosVeiculo.chassi = chassiHistorico;
+    if (dadosVeiculo.renavam === '-' && renavamHistorico) dadosVeiculo.renavam = renavamHistorico;
 
     // 5. Caso NEGATIVO (Nenhuma seguradora localizada no histórico)
-    if (seguradoraIdx === -1) {
+    if (deteccao.seguradoraIdx === -1) {
       return {
         placa: placaLimpa,
         positivo: false,
         status: 'NEGATIVO',
         fonteHistorico,
         custoInternoTotal,
-        mensagem: 'Nenhum registro de sinistro com indenização integral (BDVII) localizado no histórico dominial do veículo.',
-        bloco01Entidade: null,
-        bloco02Sinistro: null,
-        bloco03Segurado: null,
-        bloco04Veiculo,
+        mensagem: 'Nenhum registro de sinistro com indenização integral (BDVII) localizado.',
+        dadosEntidadeFiliada: null,
+        dadosSinistro: null,
+        dadosSegurado: null,
+        dadosVeiculo,
         metadados: {
-          totalProprietariosAnalisados: timeline.length,
           consultadoEm: new Date().toISOString()
         }
       };
     }
 
-    // 6. Caso POSITIVO: Montar Blocos 01, 02 e 03
-    const seguradoraProp = timeline[seguradoraIdx];
-    const seguradoProp = seguradoraIdx > 0 ? timeline[seguradoraIdx - 1] : null;
+    // 6. Caso POSITIVO: Montar as 4 seções oficiais
+    const seguradoraProp = timeline[deteccao.seguradoraIdx];
+    const seguradoProp = deteccao.seguradoraIdx > 0 ? timeline[deteccao.seguradoraIdx - 1] : null;
+
+    logger.info(
+      `[E24 BDVII] POSITIVO para ${placaLimpa}: Seguradora=${deteccao.razaoSocial}, CNPJ=${seguradoraProp.documento}, SUSEP=${deteccao.codigoSusep || 'N/A'}, SeguradoDoc=${seguradoProp?.documento || 'N/A'}`
+    );
 
     // Resolver nome/cidade do segurado caso venha vazio na API externa
     let seguradoNomeRaw = seguradoProp?.nome || null;
@@ -517,23 +586,27 @@ class E24Service {
       if (!seguradoUf && fb.uf) seguradoUf = fb.uf;
     }
 
-    // Data da posse da seguradora e cálculo da Data do Sinistro (30 dias antes)
+    // Data do Sinistro: 30 dias antes da data da posse da seguradora
     const dataPosseBase =
       seguradoraProp.dataMovimentacao ||
       (seguradoraProp.ano ? new Date(Date.UTC(seguradoraProp.ano, 0, 1, 12, 0, 0)) : null);
 
-    const dataPosseFormatada = formatarDataBR(dataPosseBase);
     const dataSinistroCalculada = calcularDataSinistro30DiasAntes(dataPosseBase) || 'NÃO INFORMADA';
 
-    // Cidade/UF do proprietário imediatamente anterior à seguradora
+    // Cidade/UF extraída do proprietário imediatamente anterior à seguradora
     const cidadeUfFinal =
       seguradoMunicipio && seguradoUf
         ? `${seguradoMunicipio} / ${seguradoUf}`
-        : seguradoMunicipio || seguradoUf || (seguradoraProp.municipio && seguradoraProp.uf ? `${seguradoraProp.municipio} / ${seguradoraProp.uf}` : 'NÃO INFORMADA');
+        : seguradoMunicipio || seguradoUf || 'NÃO INFORMADA';
 
-    // Máscaras LGPD do Segurado (Bloco 03)
-    const nomeMascarado = mascararNomeSegurado(seguradoNomeRaw);
+    // Documento e Nome do Segurado:
+    // - Pessoa Jurídica (CNPJ): mostrar TODOS os dados completos (nome e CNPJ sem asteriscos)
+    // - Pessoa Física (CPF): mostrar apenas 1º nome + asteriscos e 3 primeiros dígitos do CPF + asteriscos
     const { tipoDocumento, documentoMascarado } = mascararDocumentoSegurado(seguradoProp?.documento);
+    const nomeSeguradoFinal =
+      tipoDocumento === 'CNPJ'
+        ? (seguradoNomeRaw ? seguradoNomeRaw.toUpperCase() : 'NÃO INFORMADO')
+        : mascararNomeSegurado(seguradoNomeRaw);
 
     return {
       placa: placaLimpa,
@@ -541,29 +614,29 @@ class E24Service {
       status: 'POSITIVO',
       fonteHistorico,
       custoInternoTotal,
-      mensagem: 'Consta registro de Sinistro com Indenização Integral (BDVII) vinculado à transferência dominial para Seguradora Não-Vida.',
-      bloco01Entidade: {
-        entidade: seguradoraRazaoSocial || 'SEGURADORA IDENTIFICADA',
+      mensagem: 'Consta registro de Sinistro com Indenização Integral (BDVII).',
+      dadosEntidadeFiliada: {
+        titulo: 'Dados da Entidade Filiada',
+        entidade: deteccao.razaoSocial || 'SEGURADORA IDENTIFICADA',
         cnpj: formatarCnpj(seguradoraProp.documento),
-        codigoSusep: seguradoraCodigoSusep || 'NÃO LOCALIZADO'
+        codigoSusep: deteccao.codigoSusep || 'NÃO LOCALIZADO'
       },
-      bloco02Sinistro: {
+      dadosSinistro: {
+        titulo: 'Dados do sinistro',
         ramo: 'Automóvel',
         tipoSeguro: 'Compreensivo',
         status: 'Sinistro Indenizado Integralmente',
         dataSinistro: dataSinistroCalculada,
-        dataPosseSeguradora: dataPosseFormatada,
         cidadeUf: cidadeUfFinal
       },
-      bloco03Segurado: {
-        nomeCompleto: nomeMascarado,
+      dadosSegurado: {
+        titulo: 'Dados do Segurado',
+        nomeCompleto: nomeSeguradoFinal,
         tipoDocumento,
         documento: documentoMascarado
       },
-      bloco04Veiculo,
+      dadosVeiculo,
       metadados: {
-        totalProprietariosAnalisados: timeline.length,
-        cnaeSeguradora: seguradoraCnae,
         consultadoEm: new Date().toISOString()
       }
     };
