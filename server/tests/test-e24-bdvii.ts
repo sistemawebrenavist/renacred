@@ -104,6 +104,42 @@ async function runTests() {
   assert.strictEqual((normalized.dados.metadados as any).total_proprietarios_analisados, undefined);
   console.log('6. Normalizer E24 (Sem palavra bloco, títulos exatos e sem campos proibidos): OK');
 
+  // 7. Validar resposta NEGATIVA (NÃO deve exibir dados_veiculo)
+  const normNeg = normalizeE24({
+    placa: 'IZP0F21',
+    positivo: false,
+    status: 'NEGATIVO',
+    mensagem: 'Nenhum registro de sinistro com indenização integral (BDVII) localizado.'
+  }, 'IZP0F21');
+  assert.strictEqual(normNeg.totalRegistros, 0);
+  assert.strictEqual(normNeg.dados.positivo, false);
+  assert.strictEqual((normNeg.dados as any).dados_veiculo, undefined, 'Resposta negativa NÃO pode conter dados_veiculo');
+  console.log('7. Resposta NEGATIVA sem dados_veiculo: OK');
+
+  // 8. Validar Fallback sem segurado + Múltiplos registros
+  const normMulti = normalizeE24({
+    placa: 'ABC1D23',
+    positivo: true,
+    status: 'POSITIVO',
+    ocorrencias: [
+      {
+        dadosEntidadeFiliada: { titulo: 'Dados da Entidade Filiada', entidade: 'PORTO SEGURO', cnpj: '61.198.164/0001-60', codigoSusep: '05886' },
+        dadosSinistro: { titulo: 'Dados do sinistro', ramo: 'Automóvel', tipoSeguro: 'Compreensivo', status: 'Sinistro Indenizado Integralmente', dataSinistro: '', cidadeUf: '' },
+        dadosSegurado: null
+      },
+      {
+        dadosEntidadeFiliada: { titulo: 'Dados da Entidade Filiada', entidade: 'BRADESCO SEGUROS', cnpj: '92.682.038/0001-00', codigoSusep: '05312' },
+        dadosSinistro: { titulo: 'Dados do sinistro', ramo: 'Automóvel', tipoSeguro: 'Compreensivo', status: 'Sinistro Indenizado Integralmente', dataSinistro: '10/03/2024', cidadeUf: 'SAO PAULO / SP' },
+        dadosSegurado: null
+      }
+    ],
+    dadosVeiculo: { titulo: 'Dados do Veículo', placa: 'ABC1D23', chassi: '-', renavam: '-', marca: 'VW', modelo: 'GOL', anoFabricacao: '2020', anoModelo: '2021', cor: 'BRANCA', fipe: '-', valor: '-' }
+  }, 'ABC1D23');
+  assert.strictEqual(normMulti.totalRegistros, 2);
+  assert.strictEqual(normMulti.dados.ocorrencias.length, 2);
+  assert.strictEqual(normMulti.dados.dados_segurado, undefined, 'Fallback sem segurado deve omitir dados_segurado');
+  console.log('8. Fallback sem segurado + Múltiplos registros: OK');
+
   console.log('\n✅ TODOS OS TESTES E24 BDVII PASSARAM COM SUCESSO!');
 }
 

@@ -214,3 +214,75 @@ export function calcularDataSinistro30DiasAntes(dataPosse?: string | Date | null
 export function getTotalSeguradorasSusep(): number {
   return susepPorCnpjExato.size;
 }
+
+interface SeguradoraConhecida {
+  termos: string[];
+  razaoSocial: string;
+  cnpj: string;
+  susep: string;
+}
+
+const SEGURADORAS_CONHECIDAS_LEILAO: SeguradoraConhecida[] = [
+  { termos: ['PORTO SEGURO'], razaoSocial: 'PORTO SEGURO COMPANHIA DE SEGUROS GERAIS', cnpj: '61198164000160', susep: '05886' },
+  { termos: ['AZUL SEGURO', 'AZUL CIA'], razaoSocial: 'AZUL COMPANHIA DE SEGUROS GERAIS', cnpj: '33448150000111', susep: '05355' },
+  { termos: ['ITAU SEGURO', 'ITAÚ SEGURO'], razaoSocial: 'ITAU SEGUROS DE AUTO E RESIDENCIA S.A.', cnpj: '08816067000100', susep: '03182' },
+  { termos: ['BRADESCO'], razaoSocial: 'BRADESCO AUTO/RE COMPANHIA DE SEGUROS', cnpj: '92682038000100', susep: '05312' },
+  { termos: ['ALLIANZ'], razaoSocial: 'ALLIANZ SEGUROS S.A.', cnpj: '61573796000166', susep: '05177' },
+  { termos: ['ZURICH'], razaoSocial: 'ZURICH MINAS BRASIL SEGUROS S.A.', cnpj: '17197385000121', susep: '05495' },
+  { termos: ['MAPFRE'], razaoSocial: 'MAPFRE SEGUROS GERAIS S.A.', cnpj: '61074175000138', susep: '06238' },
+  { termos: ['TOKIO MARINE'], razaoSocial: 'TOKIO MARINE SEGURADORA S.A.', cnpj: '33164021000100', susep: '06190' },
+  { termos: ['HDI'], razaoSocial: 'HDI SEGUROS S.A.', cnpj: '29980158000157', susep: '06572' },
+  { termos: ['LIBERTY', 'YELUM'], razaoSocial: 'YELUM SEGUROS S.A.', cnpj: '61550141000172', susep: '05185' },
+  { termos: ['SUL AMERICA', 'SULAMERICA'], razaoSocial: 'SUL AMERICA COMPANHIA NACIONAL DE SEGUROS', cnpj: '33041062000109', susep: '05118' },
+  { termos: ['SOMPO', 'MARITIMA'], razaoSocial: 'SOMPO SEGUROS S.A.', cnpj: '61383493000180', susep: '05720' },
+  { termos: ['SUHAI'], razaoSocial: 'SUHAI SEGURADORA S.A.', cnpj: '16825255000123', susep: '04952' },
+  { termos: ['MITSUI'], razaoSocial: 'MITSUI SUMITOMO SEGUROS S.A.', cnpj: '33016221000107', susep: '06602' },
+  { termos: ['ALFA SEGURO'], razaoSocial: 'ALFA SEGURADORA S.A.', cnpj: '02713529000188', susep: '06467' },
+  { termos: ['CHUBB'], razaoSocial: 'CHUBB SEGUROS BRASIL S.A.', cnpj: '03502099000118', susep: '06513' },
+  { termos: ['GENERALI'], razaoSocial: 'GENERALI BRASIL SEGUROS S.A.', cnpj: '33072307000157', susep: '05908' },
+  { termos: ['CAIXA SEGUR'], razaoSocial: 'CAIXA SEGURADORA S.A.', cnpj: '34020354000110', susep: '05631' },
+  { termos: ['BANCO DO BRASIL', 'BB SEGURO', 'BRASILVEICULOS'], razaoSocial: 'BRASILVEICULOS COMPANHIA DE SEGUROS', cnpj: '01356570000181', susep: '06181' },
+  { termos: ['INDIANA'], razaoSocial: 'INDIANA SEGUROS S.A.', cnpj: '61100145000159', susep: '05843' },
+  { termos: ['SANCOR'], razaoSocial: 'SANCOR SEGUROS DO BRASIL S.A.', cnpj: '17643407000130', susep: '02950' },
+  { termos: ['EZZE'], razaoSocial: 'EZZE SEGUROS S.A.', cnpj: '31534848000124', susep: '04928' }
+];
+
+/**
+ * Resolve razão social, CNPJ e código SUSEP de uma seguradora a partir do nome textual (ex: tabela de leilões)
+ */
+export function resolverSeguradoraPorNome(nomeRaw?: string | null): {
+  razaoSocial: string;
+  cnpj: string | null;
+  codigoSusep: string | null;
+} | null {
+  if (!nomeRaw) return null;
+  const upper = String(nomeRaw)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .trim();
+
+  if (!upper || upper === 'T' || upper === 'TRUE' || upper === 'F' || upper === 'FALSE') {
+    return null;
+  }
+
+  for (const seg of SEGURADORAS_CONHECIDAS_LEILAO) {
+    if (seg.termos.some((t) => upper.includes(t))) {
+      return {
+        razaoSocial: seg.razaoSocial,
+        cnpj: formatarCnpj(seg.cnpj),
+        codigoSusep: buscarCodigoSusepPorCnpj(seg.cnpj) || seg.susep
+      };
+    }
+  }
+
+  if (isNomeSeguradora(upper)) {
+    return {
+      razaoSocial: upper,
+      cnpj: null,
+      codigoSusep: null
+    };
+  }
+
+  return null;
+}

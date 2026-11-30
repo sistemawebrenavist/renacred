@@ -1989,67 +1989,117 @@ export function normalizeE24(raw: any, query?: string): NormalizedResult {
   const placa = String(raw?.placa || query || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   const positivo = Boolean(raw?.positivo);
 
-  const ent = raw?.dadosEntidadeFiliada || raw?.bloco01Entidade || null;
-  const sin = raw?.dadosSinistro || raw?.bloco02Sinistro || null;
-  const seg = raw?.dadosSegurado || raw?.bloco03Segurado || null;
+  // Resposta NEGATIVA: não exibir dados do veículo nem blocos nulos
+  if (!positivo) {
+    return {
+      totalRegistros: 0,
+      dados: {
+        placa,
+        positivo: false,
+        status: 'NEGATIVO',
+        consta_indenizacao: false,
+        mensagem: raw?.mensagem || 'Nenhum registro de sinistro com indenização integral (BDVII) localizado.',
+        metadados: {
+          consultado_em: raw?.metadados?.consultadoEm || new Date().toISOString()
+        }
+      }
+    };
+  }
+
+  const formatarOcorrencia = (oc: any) => {
+    const ent = oc?.dadosEntidadeFiliada || oc?.dados_entidade_filiada || null;
+    const sin = oc?.dadosSinistro || oc?.dados_sinistro || null;
+    const seg = oc?.dadosSegurado || oc?.dados_segurado || null;
+
+    const item: any = {
+      dados_entidade_filiada: ent
+        ? {
+            titulo: ent.titulo || 'Dados da Entidade Filiada',
+            entidade: ent.entidade || '',
+            cnpj: ent.cnpj || '',
+            codigo_susep: ent.codigoSusep ?? ent.codigo_susep ?? ''
+          }
+        : null,
+      dados_sinistro: sin
+        ? {
+            titulo: sin.titulo || 'Dados do sinistro',
+            ramo: sin.ramo || 'Automóvel',
+            tipo_seguro: sin.tipoSeguro || sin.tipo_seguro || 'Compreensivo',
+            status: sin.status || 'Sinistro Indenizado Integralmente',
+            data_sinistro: sin.dataSinistro ?? sin.data_sinistro ?? '',
+            cidade_uf: sin.cidadeUf ?? sin.cidade_uf ?? ''
+          }
+        : null
+    };
+
+    // Ocultar dados_segurado quando não houver dados do segurado
+    const temSegurado =
+      seg &&
+      ((seg.nomeCompleto && seg.nomeCompleto !== 'NÃO INFORMADO') ||
+        (seg.nome_completo && seg.nome_completo !== 'NÃO INFORMADO') ||
+        (seg.documento && seg.documento !== 'NÃO INFORMADO'));
+
+    if (temSegurado) {
+      item.dados_segurado = {
+        titulo: seg.titulo || 'Dados do Segurado',
+        nome_completo: seg.nomeCompleto || seg.nome_completo || '',
+        tipo_documento: seg.tipoDocumento || seg.tipo_documento || '',
+        documento: seg.documento || ''
+      };
+    }
+
+    return item;
+  };
+
+  const ocorrenciasRaw =
+    Array.isArray(raw?.ocorrencias) && raw.ocorrencias.length > 0
+      ? raw.ocorrencias
+      : [
+          {
+            dadosEntidadeFiliada: raw?.dadosEntidadeFiliada || raw?.bloco01Entidade,
+            dadosSinistro: raw?.dadosSinistro || raw?.bloco02Sinistro,
+            dadosSegurado: raw?.dadosSegurado || raw?.bloco03Segurado
+          }
+        ];
+
+  const ocorrenciasFormatadas = ocorrenciasRaw.map(formatarOcorrencia);
+  const principal = ocorrenciasFormatadas[0];
   const vei = raw?.dadosVeiculo || raw?.bloco04Veiculo || null;
 
-  const dados = {
+  const dados: any = {
     placa,
-    positivo,
-    status: positivo ? 'POSITIVO' : 'NEGATIVO',
-    consta_indenizacao: positivo,
-    mensagem: positivo
-      ? 'Consta registro de Sinistro com Indenização Integral (BDVII).'
-      : (raw?.mensagem || 'Nenhum registro de sinistro com indenização integral (BDVII) localizado.'),
-    dados_entidade_filiada: ent
+    positivo: true,
+    status: 'POSITIVO',
+    consta_indenizacao: true,
+    mensagem: 'Consta registro de Sinistro com Indenização Integral (BDVII).',
+    dados_entidade_filiada: principal.dados_entidade_filiada,
+    dados_sinistro: principal.dados_sinistro,
+    ...(principal.dados_segurado ? { dados_segurado: principal.dados_segurado } : {}),
+    ...(ocorrenciasFormatadas.length > 1 ? { ocorrencias: ocorrenciasFormatadas } : {}),
+    ...(vei
       ? {
-          titulo: ent.titulo || 'Dados da Entidade Filiada',
-          entidade: ent.entidade,
-          cnpj: ent.cnpj,
-          codigo_susep: ent.codigoSusep
+          dados_veiculo: {
+            titulo: vei.titulo || 'Dados do Veículo',
+            placa: vei.placa,
+            chassi: vei.chassi,
+            renavam: vei.renavam,
+            marca: vei.marca,
+            modelo: vei.modelo,
+            ano_fabricacao: vei.anoFabricacao,
+            ano_modelo: vei.anoModelo,
+            cor: vei.cor,
+            fipe: vei.fipe,
+            valor: vei.valor
+          }
         }
-      : null,
-    dados_sinistro: sin
-      ? {
-          titulo: sin.titulo || 'Dados do sinistro',
-          ramo: sin.ramo,
-          tipo_seguro: sin.tipoSeguro,
-          status: sin.status,
-          data_sinistro: sin.dataSinistro,
-          cidade_uf: sin.cidadeUf
-        }
-      : null,
-    dados_segurado: seg
-      ? {
-          titulo: seg.titulo || 'Dados do Segurado',
-          nome_completo: seg.nomeCompleto,
-          tipo_documento: seg.tipoDocumento,
-          documento: seg.documento
-        }
-      : null,
-    dados_veiculo: vei
-      ? {
-          titulo: vei.titulo || 'Dados do Veículo',
-          placa: vei.placa,
-          chassi: vei.chassi,
-          renavam: vei.renavam,
-          marca: vei.marca,
-          modelo: vei.modelo,
-          ano_fabricacao: vei.anoFabricacao,
-          ano_modelo: vei.anoModelo,
-          cor: vei.cor,
-          fipe: vei.fipe,
-          valor: vei.valor
-        }
-      : null,
+      : {}),
     metadados: {
       consultado_em: raw?.metadados?.consultadoEm || new Date().toISOString()
     }
   };
 
   return {
-    totalRegistros: positivo ? 1 : 0,
+    totalRegistros: ocorrenciasFormatadas.length,
     dados
   };
 }

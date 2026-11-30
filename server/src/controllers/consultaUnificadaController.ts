@@ -439,9 +439,11 @@ export const executarConsultaWeb = async (req: any, res: Response) => {
     });
 
     const isMaintenance = /manuten|service unavailable|503|timeout|econnaborted|etimedout|falha na consulta oficial/i.test(error.message || '');
-    const cleanMessage = isMaintenance || !error.message
-      ? 'Estamos em manutenção, tente mais tarde'
-      : (error.message.includes('Estamos em manutenção') ? error.message : 'Estamos em manutenção, tente mais tarde');
+    const cleanMessage = error?.isProviderUnavailable && error?.message
+      ? error.message
+      : (isMaintenance || !error.message
+          ? 'Estamos em manutenção, tente mais tarde'
+          : (error.message.includes('Estamos em manutenção') ? error.message : 'Estamos em manutenção, tente mais tarde'));
 
     return res.status(503).json({
       success: false,
@@ -861,9 +863,11 @@ export const executarConsultaApiV1 = async (req: any, res: Response) => {
     });
 
     const isMaintenance = /manuten|service unavailable|503|timeout|econnaborted|etimedout|falha na consulta oficial/i.test(error.message || '');
-    const cleanMessage = isMaintenance || !error.message
-      ? 'Estamos em manutenção, tente mais tarde'
-      : (error.message.includes('Estamos em manutenção') ? error.message : 'Estamos em manutenção, tente mais tarde');
+    const cleanMessage = error?.isProviderUnavailable && error?.message
+      ? error.message
+      : (isMaintenance || !error.message
+          ? 'Estamos em manutenção, tente mais tarde'
+          : (error.message.includes('Estamos em manutenção') ? error.message : 'Estamos em manutenção, tente mais tarde'));
 
     return res.status(503).json({
       success: false,
