@@ -156,27 +156,10 @@ export default function CatalogoProdutos() {
                   </div>
                 </div>
 
-                {/* Título & Descrição */}
-                <h3 className="text-sm font-bold text-slate-900 leading-snug line-clamp-1">
+                {/* Somente Nome do Produto (sem descrição/highlights técnicos nos cards) */}
+                <h3 className="text-sm font-bold text-slate-900 leading-snug line-clamp-2 min-h-[2.5rem] flex items-center">
                   {p.name}
                 </h3>
-                <p className="text-xs text-slate-500 mt-1.5 leading-relaxed line-clamp-2">
-                  {p.description}
-                </p>
-
-                {/* Tags de Recursos / Dados Retornados (conciso, sem poluição) */}
-                <div className="mt-3 pt-3 border-t border-slate-100">
-                  <div className="flex flex-wrap gap-1.5">
-                    {p.highlights.slice(0, 3).map((item, idx) => (
-                      <span
-                        key={idx}
-                        className="text-[10.5px] bg-slate-50 text-slate-600 border border-slate-200/70 px-2 py-0.5 rounded-md truncate max-w-full"
-                      >
-                        {item}
-                      </span>
-                    ))}
-                  </div>
-                </div>
               </div>
 
               {/* Rodapé: Parâmetro de Entrada + Status + Ação */}

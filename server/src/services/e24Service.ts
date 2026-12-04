@@ -3,6 +3,7 @@ import { logger } from '../utils/logger';
 import { infoPool, syncVeicularToInfosinistros } from './syncToInfosinistrosService';
 import { resolveCnpjRazaoSocial } from './cnpjService';
 import { fipeGratisService } from './fipeGratisService';
+import { sharedFetchBrasilCache, OrigemFonteFetchBrasil } from './sharedFetchBrasilCache.service';
 import {
   buscarCodigoSusepPorCnpj,
   isCnaeSeguradoraNaoVida,
@@ -120,12 +121,15 @@ async function consultarHistoricoBaseInterna(placaLimpa: string): Promise<{
   proprietarios: ProprietarioCronologico[];
   chassi: string | null;
   renavam: string | null;
+  hasFreshOnlineSync: boolean;
 } | null> {
   try {
     if (!infoPool || typeof infoPool.query !== 'function') return null;
 
     const variacoes = gerarVariacoesPlaca(placaLimpa);
     const placeholders = variacoes.map((_, i) => `$${i + 1}`).join(', ');
+    const freshTtlMs = parseInt(process.env.FETCHBRASIL_SHARED_CACHE_TTL_SEC || '86400', 10) * 1000;
+    const nowMs = Date.now();
 
     const query = `
       SELECT id, placa, placaantiga, chassi, renavam, cpfcnpj, tipodocumento, nome,
@@ -141,9 +145,20 @@ async function consultarHistoricoBaseInterna(placaLimpa: string): Promise<{
 
     let chassi: string | null = null;
     let renavam: string | null = null;
+    let hasFreshOnlineSync = false;
     const proprietarios: ProprietarioCronologico[] = [];
 
     res.rows.forEach((row: any, idx: number) => {
+      const fonteUpper = String(row.fonte || '').toUpperCase();
+      const createdAtMs = row.createdat ? new Date(row.createdat).getTime() : 0;
+      if (
+        (fonteUpper === 'RENACRED' || fonteUpper === 'FETCHBRASIL_ONLINE') &&
+        createdAtMs > 0 &&
+        nowMs - createdAtMs <= freshTtlMs
+      ) {
+        hasFreshOnlineSync = true;
+      }
+
       if (!chassi && row.chassi && String(row.chassi).trim().length >= 10) {
         chassi = String(row.chassi).trim().toUpperCase();
       }
@@ -186,8 +201,10 @@ async function consultarHistoricoBaseInterna(placaLimpa: string): Promise<{
 
     if (proprietarios.length === 0) return null;
 
-    logger.info(`[E24 BDVII] Base interna encontrada para ${placaLimpa}: ${proprietarios.length} registros (Custo API: R$ 0,00)`);
-    return { proprietarios, chassi, renavam };
+    logger.info(
+      `[E24 BDVII] Base interna encontrada para ${placaLimpa}: ${proprietarios.length} registros (freshOnlineSync=${hasFreshOnlineSync})`
+    );
+    return { proprietarios, chassi, renavam, hasFreshOnlineSync };
   } catch (err: any) {
     logger.warn(`[E24 BDVII] Erro ao consultar base interna historico_proprietarios para ${placaLimpa}: ${err.message}`);
     return null;
@@ -275,35 +292,45 @@ async function consultarLeiloesBaseInterna(placaLimpa: string): Promise<{
 }
 
 /**
- * Fallback externo: API FetchBrasil historico_proprietario (Custo R$ 0,17)
+ * Consulta externa com Cache Compartilhado Redis + Single-Flight (E24 <-> P37 InfoSinistros)
  */
 async function consultarHistoricoApiExterna(placaLimpa: string): Promise<{
   proprietarios: ProprietarioCronologico[];
   chassi: string | null;
   renavam: string | null;
   rawData: any;
+  origemFonte: OrigemFonteFetchBrasil;
+  custoOrigem: number;
 }> {
   const apiUrl = process.env.FETCHBRASIL_API_URL || 'https://api.fetchbrasil.pro';
   const token = process.env.FETCHBRASIL_API_TOKEN || 'FB-2414-FE5E-D56B-F396';
 
-  logger.info(`[E24 BDVII] Acionando API externa historico_proprietario para ${placaLimpa}...`);
+  const sharedRes = await sharedFetchBrasilCache.getOrFetchHistoricoProprietario(
+    placaLimpa,
+    async () => {
+      logger.info(`[E24 BDVII] Acionando API externa historico_proprietario para ${placaLimpa}...`);
+      const response = await axios.get(apiUrl, {
+        params: {
+          token,
+          api: 'historico_proprietario',
+          query: placaLimpa
+        },
+        timeout: 25000
+      });
 
-  const response = await axios.get(apiUrl, {
-    params: {
-      token,
-      api: 'historico_proprietario',
-      query: placaLimpa
+      const data = response.data;
+      if (!data || data.success === false || data.error) {
+        const errMsg = data?.message || data?.error || 'Falha ao consultar histórico de proprietários.';
+        throw new Error(errMsg);
+      }
+      return data;
     },
-    timeout: 25000
-  });
+    { custoExterno: 0.17, produtoOrigem: 'E24' }
+  );
 
-  const rawData = response.data;
-  if (!rawData || rawData.success === false || rawData.error) {
-    const errMsg = rawData?.message || rawData?.error || 'Falha ao consultar histórico de proprietários.';
-    throw new Error(errMsg);
-  }
+  const rawData = sharedRes.data;
 
-  // Sincronizar imediatamente na base interna para que próximas consultas tenham custo R$ 0,00
+  // Sincronizar imediatamente na base interna para que próximas consultas tenham registro online fresco
   setImmediate(() => {
     syncVeicularToInfosinistros(placaLimpa, rawData, 'E24').catch((e) =>
       logger.warn(`[E24 BDVII] Erro na sincronização assíncrona de ${placaLimpa}: ${e.message}`)
@@ -336,7 +363,9 @@ async function consultarHistoricoApiExterna(placaLimpa: string): Promise<{
     proprietarios,
     chassi: rawData.chassi ? String(rawData.chassi).trim().toUpperCase() : null,
     renavam: rawData.renavam ? String(rawData.renavam).trim() : null,
-    rawData
+    rawData,
+    origemFonte: sharedRes.origemFonte,
+    custoOrigem: sharedRes.custoOrigem
   };
 }
 
@@ -676,54 +705,53 @@ class E24Service {
 
     // 1. FLUXO PRINCIPAL: Verificar primeiro na base interna
     const interno = await consultarHistoricoBaseInterna(placaLimpa);
+    const hasFreshOnlineSync = Boolean(interno?.hasFreshOnlineSync);
+
     if (interno && interno.proprietarios.length > 0) {
       proprietariosBrutos = interno.proprietarios;
       chassiHistorico = interno.chassi;
       renavamHistorico = interno.renavam;
       fonteHistorico = 'BASE_INTERNA_RENACRED';
       custoInternoTotal = 0;
-    } else {
-      // Sem registro na base interna -> Consultar API externa FetchBrasil
-      try {
-        const externo = await consultarHistoricoApiExterna(placaLimpa);
-        proprietariosBrutos = externo.proprietarios;
-        chassiHistorico = externo.chassi;
-        renavamHistorico = externo.renavam;
-        fonteHistorico = 'API_HISTORICO_PROPRIETARIO';
-        custoInternoTotal = 0.17;
-      } catch (errExt: any) {
-        logger.warn(`[E24 BDVII] API externa indisponível/falhou para ${placaLimpa}: ${errExt.message}`);
-        apiExternaFalhou = true;
-      }
     }
 
-    // 2. Se veio da base interna, analisar timeline e complementar via API externa se estiver incompleta
+    // 2. Avaliar suficiência da base interna:
+    // - Se já POSITIVOU seguradora com dados completos (data exata + segurado + cidade/UF): reaproveita direto (R$ 0,00)
+    // - Se NÃO positivou: SÓ aceita negativo direto da base interna se houver sincronização online recente (dentro do TTL).
+    //   Caso contrário (ex: apenas registro legado DETRAN_HISTORICO de 2020 como QJO8915/IZA4A49/AHF5406), DEVE consultar a API externa!
     let timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
     let deteccoes = await detectarTodasSeguradorasNaTimeline(timeline);
 
-    if (fonteHistorico === 'BASE_INTERNA_RENACRED' && deteccoes.length > 0) {
-      const precisaComplementar = deteccoes.some((d) => {
+    const positivoIncompletoNaBase =
+      deteccoes.length > 0 &&
+      deteccoes.some((d) => {
         const segProp = timeline[d.seguradoraIdx];
         const antProp = d.seguradoraIdx > 0 ? timeline[d.seguradoraIdx - 1] : null;
         return !antProp || !segProp.dataMovimentacao || (!antProp.municipio && !antProp.uf);
       });
 
-      if (precisaComplementar) {
-        logger.info(`[E24 BDVII] Base interna parcial para ${placaLimpa}. Tentando complementação via API externa...`);
-        try {
-          const externo = await consultarHistoricoApiExterna(placaLimpa);
-          proprietariosBrutos = [...proprietariosBrutos, ...externo.proprietarios];
-          if (!chassiHistorico && externo.chassi) chassiHistorico = externo.chassi;
-          if (!renavamHistorico && externo.renavam) renavamHistorico = externo.renavam;
-          fonteHistorico = 'API_HISTORICO_PROPRIETARIO';
-          custoInternoTotal = 0.17;
+    const precisaConsultarFonteExterna =
+      proprietariosBrutos.length === 0 ||
+      positivoIncompletoNaBase ||
+      (deteccoes.length === 0 && !hasFreshOnlineSync);
 
-          timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
-          deteccoes = await detectarTodasSeguradorasNaTimeline(timeline);
-        } catch (errComp: any) {
-          logger.warn(`[E24 BDVII] Complementação externa falhou para ${placaLimpa} (${errComp.message}). Seguindo com fallback interno.`);
-          apiExternaFalhou = true;
-        }
+    if (precisaConsultarFonteExterna) {
+      logger.info(
+        `[E24 BDVII] Consultando fonte online (com cache compartilhado Redis/single-flight) para ${placaLimpa} (interno=${proprietariosBrutos.length}, deteccoes=${deteccoes.length}, freshOnlineSync=${hasFreshOnlineSync})`
+      );
+      try {
+        const externo = await consultarHistoricoApiExterna(placaLimpa);
+        proprietariosBrutos = [...proprietariosBrutos, ...externo.proprietarios];
+        if (!chassiHistorico && externo.chassi) chassiHistorico = externo.chassi;
+        if (!renavamHistorico && externo.renavam) renavamHistorico = externo.renavam;
+        fonteHistorico = externo.origemFonte === 'FONTE_EXTERNA' ? 'API_HISTORICO_PROPRIETARIO' : 'BASE_INTERNA_RENACRED';
+        custoInternoTotal = externo.custoOrigem;
+
+        timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
+        deteccoes = await detectarTodasSeguradorasNaTimeline(timeline);
+      } catch (errExt: any) {
+        logger.warn(`[E24 BDVII] API externa indisponível/falhou para ${placaLimpa}: ${errExt.message}`);
+        apiExternaFalhou = true;
       }
     }
 

@@ -141,38 +141,17 @@ export function isFetchBrasilNotFound(data: any, status?: number): boolean {
     }
   }
 
-  // 2. Se a mensagem ou erro for explicitamente "Registro não encontrado", "Nada Consta" ou "Veículo não encontrado"
-  const errStr = String(data.error || data.erro || '').trim().toLowerCase();
-  if (
-    errStr === 'registro não encontrado' ||
-    errStr === 'registro nao encontrado' ||
-    errStr === 'veículo não encontrado' ||
-    errStr === 'veiculo nao encontrado' ||
-    errStr === 'nada consta'
-  ) {
+  // 2. Se a mensagem ou erro for explicitamente "Registro não encontrado", "Nada Consta", "Nenhum dado encontrado" ou "Nenhum veículo encontrado"
+  const notFoundPattern =
+    /nenhum dado encontrado|nenhum registro encontrado|nenhum ve[ií]culo encontrado|n[aã]o foram encontrados|n[aã]o possui ve[ií]culos|sem registros|sem ve[ií]culos|frota vazia|nada consta|registro n[aã]o encontrado|ve[ií]culo n[aã]o encontrado|nome n[aã]o encontrado|cpf n[aã]o encontrado|cnpj n[aã]o encontrado|documento n[aã]o localizado|n[aã]o encontrado no serpro|ve[ií]culo inexistente/i;
+
+  const errStr = String(data.error || data.erro || '').trim();
+  if (errStr && notFoundPattern.test(errStr)) {
     return true;
   }
 
-  if (typeof msg === 'string') {
-    const cleanMsg = msg.trim().toLowerCase();
-    if (
-      cleanMsg === 'registro não encontrado' ||
-      cleanMsg === 'registro nao encontrado' ||
-      cleanMsg === 'nada consta' ||
-      cleanMsg === 'veículo não encontrado' ||
-      cleanMsg === 'veiculo nao encontrado' ||
-      cleanMsg === 'nenhum registro encontrado' ||
-      cleanMsg === 'documento não localizado' ||
-      cleanMsg === 'documento nao localizado' ||
-      cleanMsg.includes('veículo não encontrado') ||
-      cleanMsg.includes('veiculo nao encontrado') ||
-      cleanMsg.includes('não encontrado no serpro') ||
-      cleanMsg.includes('nao encontrado no serpro') ||
-      cleanMsg.includes('veículo inexistente') ||
-      cleanMsg.includes('veiculo inexistente')
-    ) {
-      return true;
-    }
+  if (typeof msg === 'string' && notFoundPattern.test(msg.trim())) {
+    return true;
   }
 
   return false;

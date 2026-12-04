@@ -9,7 +9,9 @@ import {
   formatarCnpj,
   getTotalSeguradorasSusep
 } from '../src/utils/susepHelper';
-import { normalizeE24 } from '../src/services/productNormalizers';
+import { normalizeE1, normalizeE3, normalizeE5, normalizeE24 } from '../src/services/productNormalizers';
+import { isFetchBrasilNotFound } from '../src/services/fetchbrasil.service';
+import { sharedFetchBrasilCache } from '../src/services/sharedFetchBrasilCache.service';
 
 async function runTests() {
   console.log('=== TESTES UNITÁRIOS PRODUTO E24 (BDVII) ===');
@@ -139,6 +141,51 @@ async function runTests() {
   assert.strictEqual(normMulti.dados.ocorrencias.length, 2);
   assert.strictEqual(normMulti.dados.dados_segurado, undefined, 'Fallback sem segurado deve omitir dados_segurado');
   console.log('8. Fallback sem segurado + Múltiplos registros: OK');
+
+  // 9. Validar isFetchBrasilNotFound (E17 "Nenhum dado encontrado para esse nome." e E3 "Nenhum veículo encontrado")
+  assert.strictEqual(isFetchBrasilNotFound({ error: 'Nenhum dado encontrado para esse nome.' }), true);
+  assert.strictEqual(isFetchBrasilNotFound({ error: 'Nenhum veículo encontrado para o CPF informado.' }), true);
+  assert.strictEqual(isFetchBrasilNotFound({ error: 'resolve_failed', message: 'Falha ao comunicar' }), false);
+  console.log('9. isFetchBrasilNotFound (E17/E3 vs erro técnico): OK');
+
+  // 10. Validar ordenação cronológica E1 (mais recente primeiro)
+  const normE1 = normalizeE1({
+    declaracoes: [
+      { numDeclaracao: '1', dataLavratura: '13/07/2000' },
+      { numDeclaracao: '2', dataLavratura: '11/05/2007' },
+      { numDeclaracao: '3', dataLavratura: '20/01/2003' }
+    ]
+  });
+  assert.strictEqual(normE1.dados.declaracoes[0].dataLavratura, '11/05/2007');
+  assert.strictEqual(normE1.dados.declaracoes[1].dataLavratura, '20/01/2003');
+  assert.strictEqual(normE1.dados.declaracoes[2].dataLavratura, '13/07/2000');
+  console.log('10. Ordenação cronológica E1 (decrescente): OK');
+
+  // 11. Validar E3 negativo estruturado e E5 Nada Consta explícito
+  const normE3 = normalizeE3({ documento: '12345678901', veiculos: [] });
+  assert.strictEqual(normE3.dados.status, 'NADA_CONSTA');
+  assert.strictEqual(normE3.dados.quantidade_veiculos, 0);
+  const normE5 = normalizeE5({ placa: 'FJK5E07', ocorrencias: [] });
+  assert.strictEqual(normE5.dados.status, 'NADA_CONSTA');
+  assert.strictEqual(normE5.dados.consta_roubo_furto, false);
+  assert(String(normE5.dados.mensagem).includes('Nenhuma ocorrência'));
+  console.log('11. E3 negativo + E5 Nada Consta explícito: OK');
+
+  // 12. Validar Single-Flight (2 chamadas simultâneas para mesma placa disparam 1 única chamada à fonte)
+  sharedFetchBrasilCache.clearLocalCacheForTests();
+  let fetchCount = 0;
+  const fakeFetcher = async () => {
+    fetchCount++;
+    await new Promise((r) => setTimeout(r, 80));
+    return { success: true, placa: 'TST9A99', historico: [] };
+  };
+  const [r1, r2] = await Promise.all([
+    sharedFetchBrasilCache.getOrFetchHistoricoProprietario('TST-9A99', fakeFetcher, { produtoOrigem: 'E24' }),
+    sharedFetchBrasilCache.getOrFetchHistoricoProprietario('tst9a99', fakeFetcher, { produtoOrigem: 'P37' })
+  ]);
+  assert.strictEqual(fetchCount, 1, 'Chamadas simultâneas devem executar fetcher apenas 1 vez');
+  assert.strictEqual(r1.custoOrigem + r2.custoOrigem, 0.17, 'Custo total na origem deve ser 1x R$ 0,17');
+  console.log(`12. Single-Flight Simultâneo (${r1.origemFonte} + ${r2.origemFonte}, fetchCount=${fetchCount}): OK`);
 
   console.log('\n✅ TODOS OS TESTES E24 BDVII PASSARAM COM SUCESSO!');
 }

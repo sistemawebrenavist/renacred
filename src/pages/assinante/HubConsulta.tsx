@@ -403,9 +403,6 @@ export default function HubConsulta() {
                   </span>
                 )}
               </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {currentProduct.description}
-              </p>
             </div>
           </div>
 

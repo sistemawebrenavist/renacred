@@ -2169,7 +2169,21 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
   switch (code.toUpperCase()) {
     // E1: Histórico Imobiliário & Cartórios (DOI)
     case 'E1': {
-      const declaracoes = dados.declaracoes || [];
+      const parseDataLavraturaTs = (val?: string | null): number => {
+        if (!val) return 0;
+        const s = String(val).trim();
+        const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+        if (br) return Date.UTC(parseInt(br[3], 10), parseInt(br[2], 10) - 1, parseInt(br[1], 10));
+        const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (iso) return Date.UTC(parseInt(iso[1], 10), parseInt(iso[2], 10) - 1, parseInt(iso[3], 10));
+        const t = Date.parse(s);
+        return isNaN(t) ? 0 : t;
+      };
+      const declaracoes = [...(dados.declaracoes || [])].sort(
+        (a: any, b: any) =>
+          parseDataLavraturaTs(b?.dataLavratura || b?.infoData) -
+          parseDataLavraturaTs(a?.dataLavratura || a?.infoData)
+      );
       return (
         <div className="space-y-4">
           <div className="bg-slate-50 border border-slate-200/90 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">

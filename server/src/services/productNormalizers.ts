@@ -166,8 +166,24 @@ export function sanitizeTipoDocumento(tipo?: string | null): string {
 /**
  * Normalizador E1: Histórico Imobiliário & Cartórios (DOI)
  */
+function parseDataLavraturaMs(val?: string | null): number {
+  if (!val) return 0;
+  const s = String(val).trim();
+  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (br) return Date.UTC(parseInt(br[3], 10), parseInt(br[2], 10) - 1, parseInt(br[1], 10));
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return Date.UTC(parseInt(iso[1], 10), parseInt(iso[2], 10) - 1, parseInt(iso[3], 10));
+  const t = Date.parse(s);
+  return isNaN(t) ? 0 : t;
+}
+
 export function normalizeE1(raw: any): NormalizedResult {
-  const declaracoes = Array.isArray(raw?.declaracoes) ? raw.declaracoes : [];
+  const declaracoesRaw = Array.isArray(raw?.declaracoes) ? raw.declaracoes : [];
+  const declaracoes = [...declaracoesRaw].sort(
+    (a: any, b: any) =>
+      parseDataLavraturaMs(b?.dataLavratura || b?.infoData) -
+      parseDataLavraturaMs(a?.dataLavratura || a?.infoData)
+  );
   const mensagem = raw?.message || raw?.mensagem || (raw?.isNotFound || declaracoes.length === 0 ? 'Nenhum histórico imobiliário encontrado para o documento informado.' : undefined);
   return {
     totalRegistros: declaracoes.length,
@@ -242,17 +258,19 @@ export function normalizeE2(raw: any): NormalizedResult {
  */
 export function normalizeE3(raw: any): NormalizedResult {
   const veiculos = Array.isArray(raw?.veiculos) ? raw.veiculos : [];
-  const aviso = raw?.message || raw?.mensagem;
+  const aviso = raw?.message || raw?.mensagem || (veiculos.length === 0 ? 'Nenhum veículo vinculado ao documento informado.' : undefined);
   const orientacao = raw?.hint || raw?.orientacao;
 
   return {
     totalRegistros: veiculos.length,
-    dados: cleanObject({
+    dados: {
       documento: raw?.documento,
       proprietario: raw?.proprietario,
+      status: veiculos.length > 0 ? 'CONSTA_VEICULOS' : 'NADA_CONSTA',
       quantidade_veiculos: veiculos.length,
-      aviso: aviso,
-      orientacao: orientacao,
+      mensagem: aviso,
+      ...(aviso ? { aviso } : {}),
+      ...(orientacao ? { orientacao } : {}),
       veiculos: veiculos.map((v: any) => ({
         placa: v.placa,
         chassi: v.chassi,
@@ -263,7 +281,7 @@ export function normalizeE3(raw: any): NormalizedResult {
         ano_fabricacao: v.ano_fabricacao || v.anoFabricacao,
         situacao: v.situacao
       }))
-    }) || null
+    }
   };
 }
 
@@ -344,12 +362,18 @@ export function normalizeE5(raw: any): NormalizedResult {
 
   return {
     totalRegistros: ocorrencias.length,
-    dados: cleanObject({
+    dados: {
       placa: raw?.placa || raw?.placa_consultada || raw?.placa_resposta,
-      chassi: chassiGeral,
+      ...(chassiGeral ? { chassi: chassiGeral } : {}),
+      status: ocorrencias.length > 0 ? 'CONSTA_OCORRENCIA' : 'NADA_CONSTA',
+      consta_roubo_furto: ocorrencias.length > 0,
+      mensagem:
+        ocorrencias.length > 0
+          ? `Consta(m) ${ocorrencias.length} ocorrência(s) de roubo/furto registrada(s) nas bases oficiais.`
+          : 'Nenhuma ocorrência de roubo ou furto localizada nas bases oficiais.',
       total_ocorrencias: ocorrencias.length,
       ocorrencias
-    }) || null
+    }
   };
 }
 

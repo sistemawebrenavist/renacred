@@ -1,7 +1,8 @@
+import axios from 'axios';
 import { logger } from '../utils/logger';
 import { infosinistrosService, InfoSinistrosPreVistoriaResponse } from './infosinistrosService';
 import { fetchbrasilService } from './fetchbrasil.service';
-import { syncVeicularToInfosinistros } from './syncToInfosinistrosService';
+import { infoPool, syncVeicularToInfosinistros } from './syncToInfosinistrosService';
 import { cleanObject } from './productNormalizers';
 import { fipeGratisService, FipeResultado } from './fipeGratisService';
 import { enrichProprietariosWithCnpj } from './cnpjService';
@@ -570,6 +571,74 @@ export class E20Service {
       registroDi: p35Bruto.registroDi || p35Bruto.registro_di || null,
       dataAtualizacao: p35Bruto.dataAtualizacao || null
     };
+
+    // 3.0 Contingência de BIN (veiculos_base_bin local + WDAPI) caso P35 venha vazio/incompleto (ex: placa DPB6D96)
+    if (!dadosVeiculo.chassi || !dadosVeiculo.marca || !dadosVeiculo.modelo || !dadosVeiculo.anoFabricacao) {
+      try {
+        const wdapiUrl = process.env.WDAPI_URL || 'https://wdapi.com.br/placas';
+        const wdapiToken = process.env.WDAPI_TOKEN || 'bede21d087b405a03f93106179672969';
+
+        // Gerar variação Mercosul <-> Antiga para busca indexada
+        const variacoesBin = [cleanPlaca];
+        if (cleanPlaca.length === 7) {
+          const l2d: Record<string, string> = { A: '0', B: '1', C: '2', D: '3', E: '4', F: '5', G: '6', H: '7', I: '8', J: '9' };
+          const d2l: Record<string, string> = { '0': 'A', '1': 'B', '2': 'C', '3': 'D', '4': 'E', '5': 'F', '6': 'G', '7': 'H', '8': 'I', '9': 'J' };
+          const q = cleanPlaca[4];
+          if (l2d[q]) variacoesBin.push(cleanPlaca.slice(0, 4) + l2d[q] + cleanPlaca.slice(5));
+          else if (d2l[q]) variacoesBin.push(cleanPlaca.slice(0, 4) + d2l[q] + cleanPlaca.slice(5));
+        }
+
+        const [binLocalRes, wdRes] = await Promise.allSettled([
+          (async () => {
+            if (!infoPool || typeof infoPool.query !== 'function') return null;
+            const ph = variacoesBin.map((_, i) => `$${i + 1}`).join(', ');
+            const r = await infoPool.query(
+              `SELECT chassi, renavam, motor, "anoFabricacao", "anoModelo", "ufPlaca", cilindradas, potencia, "qtdPax", "pesoBrutoTotal", "capacidadeCarga", eixos, faturado, "ufFaturado"
+               FROM veiculos_base_bin
+               WHERE placa IN (${ph})
+               ORDER BY "updatedAt" DESC NULLS LAST
+               LIMIT 1`,
+              variacoesBin
+            );
+            return r.rows?.[0] || null;
+          })(),
+          axios.get(`${wdapiUrl}/${cleanPlaca}/${wdapiToken}`, { timeout: 6000 }).then((r) => r.data)
+        ]);
+
+        const binRow = binLocalRes.status === 'fulfilled' && binLocalRes.value ? binLocalRes.value : {};
+        const wd = wdRes.status === 'fulfilled' && wdRes.value ? wdRes.value : {};
+        const wdExtra = wd.extra || {};
+
+        const chassiWd = wdExtra.chassi && !String(wdExtra.chassi).includes('*') ? String(wdExtra.chassi).trim().toUpperCase() : null;
+        if (!dadosVeiculo.chassi) dadosVeiculo.chassi = binRow.chassi || chassiWd || null;
+        if (!dadosVeiculo.renavam) dadosVeiculo.renavam = binRow.renavam || wdExtra.renavam || null;
+        if (!dadosVeiculo.motor) dadosVeiculo.motor = binRow.motor || wdExtra.motor || null;
+        if (!dadosVeiculo.marca) dadosVeiculo.marca = wd.MARCA || wd.marca || null;
+        if (!dadosVeiculo.modelo) dadosVeiculo.modelo = wd.MODELO || wd.modelo || wdExtra.modelo || null;
+        if (!dadosVeiculo.marcaModelo) {
+          dadosVeiculo.marcaModelo = wd.marcaModelo || (dadosVeiculo.marca && dadosVeiculo.modelo ? `${dadosVeiculo.marca}/${dadosVeiculo.modelo}` : null);
+        }
+        if (!dadosVeiculo.anoFabricacao) dadosVeiculo.anoFabricacao = binRow.anoFabricacao || wdExtra.ano_fabricacao || wd.ano || null;
+        if (!dadosVeiculo.anoModelo) dadosVeiculo.anoModelo = binRow.anoModelo || wdExtra.ano_modelo || wd.anoModelo || null;
+        if (!dadosVeiculo.cor) dadosVeiculo.cor = wd.cor || null;
+        if (!dadosVeiculo.combustivel) dadosVeiculo.combustivel = wdExtra.combustivel || null;
+        if (!dadosVeiculo.municipio) dadosVeiculo.municipio = wd.municipio || wdExtra.municipio || null;
+        if (!dadosVeiculo.uf) dadosVeiculo.uf = wd.uf || binRow.ufPlaca || wdExtra.uf_placa || null;
+        if (!dadosVeiculo.cilindradas) dadosVeiculo.cilindradas = binRow.cilindradas || wdExtra.cilindradas || null;
+        if (!dadosVeiculo.potencia) dadosVeiculo.potencia = binRow.potencia || null;
+        if (!dadosVeiculo.nacionalidade) dadosVeiculo.nacionalidade = wd.origem || wdExtra.nacionalidade || null;
+        if (!dadosVeiculo.especieVeiculo) dadosVeiculo.especieVeiculo = wdExtra.especie || null;
+        if (!dadosVeiculo.tipoVeiculo) dadosVeiculo.tipoVeiculo = wdExtra.tipo_veiculo || null;
+        if (!dadosVeiculo.segmento) dadosVeiculo.segmento = wdExtra.segmento || null;
+        if (!dadosVeiculo.subSegmento) dadosVeiculo.subSegmento = wdExtra.sub_segmento || null;
+        if (!dadosVeiculo.faturadoCnpj) dadosVeiculo.faturadoCnpj = binRow.faturado || wdExtra.faturado || null;
+        if (!dadosVeiculo.ufFaturado) dadosVeiculo.ufFaturado = binRow.ufFaturado || wdExtra.uf_faturado || null;
+
+        logger.info(`[E20] Contingência BIN aplicada para ${cleanPlaca}: Marca=${dadosVeiculo.marca}, Modelo=${dadosVeiculo.modelo}, Chassi=${dadosVeiculo.chassi}`);
+      } catch (errBin: any) {
+        logger.warn(`[E20] Falha na contingência BIN para ${cleanPlaca}: ${errBin.message}`);
+      }
+    }
 
     // 3.1 Consulta de Contingência Gratuita à Tabela FIPE Oficial (P36)
     let fipeComplementar: FipeResultado | null = null;
