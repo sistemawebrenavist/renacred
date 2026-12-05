@@ -4,6 +4,7 @@ import { logger } from '../utils/logger';
 import { findServerProduct, ServerProductConfig } from '../config/productsCatalog';
 import { normalizeProductResult, NormalizedResult } from './productNormalizers';
 import { enrichProprietariosWithCnpj } from './cnpjService';
+import { sharedFetchBrasilCache } from './sharedFetchBrasilCache.service';
 import { prisma } from '../config/database';
 import { QueryStatus } from '../types/database';
 import { infoPool } from './syncToInfosinistrosService';
@@ -908,13 +909,39 @@ export class FetchBrasilService {
         }
 
         try {
-          const response = await this.client.get('/', {
-            params: queryParams
-          });
+          let data: any;
+          let responseStatus = 200;
 
-          const data = response.data;
-          if (isFetchBrasilNotFound(data, response.status)) {
-            logger.info(`[FETCHBRASIL] Endpoint '${endpoint}' retornou 'Registro não encontrado' (${response.status}) para ${product.code}`);
+          if (endpoint === 'historico_proprietario') {
+            const shared = await sharedFetchBrasilCache.getOrFetchHistoricoProprietario(
+              cleanQuery,
+              async () => {
+                const resp = await this.client.get('/', { params: queryParams });
+                return resp.data;
+              },
+              { custoExterno: 0.17, produtoOrigem: product.code }
+            );
+            data = shared.data;
+            if (shared.origemFonte !== 'FONTE_EXTERNA' && data && typeof data === 'object') {
+              data = {
+                ...data,
+                api_central: {
+                  ...(data.api_central || {}),
+                  cache_interno: true,
+                  origem_cache: shared.origemFonte
+                }
+              };
+            }
+          } else {
+            const response = await this.client.get('/', {
+              params: queryParams
+            });
+            data = response.data;
+            responseStatus = response.status;
+          }
+
+          if (isFetchBrasilNotFound(data, responseStatus)) {
+            logger.info(`[FETCHBRASIL] Endpoint '${endpoint}' retornou 'Registro não encontrado' (${responseStatus}) para ${product.code}`);
             notFoundData = data;
             notFoundEndpoint = endpoint;
             continue;
