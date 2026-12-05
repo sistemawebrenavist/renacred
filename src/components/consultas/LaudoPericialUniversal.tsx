@@ -2384,26 +2384,42 @@ function renderConteudoProduto(code: string, dados: any, identifier: string) {
     // E3: Frota Veicular
     case 'E3': {
       const veiculos = dados.veiculos || [];
-      const aviso = dados.aviso;
+      const aviso = dados.aviso || dados.mensagem;
       const orientacao = dados.orientacao;
+      const docLimpo = String(dados.documento || identifier || '').replace(/\D/g, '');
+      const isCnpj = docLimpo.length === 14;
+      const isFrotaGrandePorte =
+        isCnpj &&
+        /limite|grande porte|excede|muitos ve[ií]culos|lote/i.test(`${aviso || ''} ${orientacao || ''}`);
 
       return (
         <div className="space-y-4">
-          {aviso && (
+          {isFrotaGrandePorte && (
             <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 text-xs text-amber-900 space-y-2">
               <div className="flex items-center space-x-2 font-bold text-sm text-amber-950">
                 <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>{aviso}</span>
+                <span>{aviso || 'Frota de Grande Porte Identificada'}</span>
               </div>
               <p className="text-amber-800 text-xs leading-relaxed">
                 {orientacao || 'A empresa pesquisada possui frota de grande porte que excede o limite máximo para retorno em lote desta consulta.'}
               </p>
               <div className="pt-2 border-t border-amber-200/60 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-800">
                 <span>Orientação: Para auditar os veículos, realize a consulta individual informando a placa ou chassi no Catálogo de Produtos.</span>
-                <span className="font-semibold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded border border-emerald-300">
-                  Custo Debitado: R$ 0,00
-                </span>
               </div>
+            </div>
+          )}
+
+          {!isFrotaGrandePorte && veiculos.length === 0 && (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-6 text-center space-y-2">
+              <div className="w-10 h-10 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center mx-auto text-slate-500">
+                <Car className="w-5 h-5" />
+              </div>
+              <p className="text-sm font-bold text-slate-800">
+                Nenhum Veículo Vinculado ao {isCnpj ? 'CNPJ' : 'CPF'} Informado
+              </p>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                {aviso || `A varredura nas bases oficiais de trânsito não localizou veículos registrados para o ${isCnpj ? 'CNPJ' : 'CPF'} pesquisado.`}
+              </p>
             </div>
           )}
 
