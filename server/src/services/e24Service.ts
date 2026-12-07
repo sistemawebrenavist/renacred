@@ -115,6 +115,64 @@ function gerarVariacoesPlaca(placaLimpa: string): string[] {
 }
 
 /**
+ * Mapeia uma linha da tabela interna historico_proprietarios para ProprietarioCronologico.
+ * REGRA CRÍTICA: usa EXCLUSIVAMENTE `datamovimentacao` como data real de posse/transferência.
+ * Nunca usa `datainclusao` (data de carga no banco) nem `datalicenciamento` como fallback,
+ * evitando datas sintéticas recentes que corrompem a ordenação cronológica e o cálculo de 30 dias.
+ */
+export function mapearLinhaBaseInterna(
+  row: any,
+  idx: number,
+  options?: { nowMs?: number; freshTtlMs?: number }
+): { proprietario: ProprietarioCronologico | null; isFreshOnlineSync: boolean } {
+  const nowMs = options?.nowMs ?? Date.now();
+  const freshTtlMs =
+    options?.freshTtlMs ?? parseInt(process.env.FETCHBRASIL_SHARED_CACHE_TTL_SEC || '86400', 10) * 1000;
+
+  const dataMov = parseDataFlexivel(row.datamovimentacao);
+  const fonteUpper = String(row.fonte || '').toUpperCase();
+  const createdAtMs = row.createdat ? new Date(row.createdat).getTime() : 0;
+
+  // Só considera sincronização online fresca se o registro recente possuir datamovimentacao real
+  // (evita que registros parciais sem data, ex: E12/BIN, mascaram a ausência de histórico completo)
+  const isFreshOnlineSync =
+    dataMov !== null &&
+    (fonteUpper === 'RENACRED' || fonteUpper === 'FETCHBRASIL_ONLINE') &&
+    createdAtMs > 0 &&
+    nowMs - createdAtMs <= freshTtlMs;
+
+  const docDigits = String(row.cpfcnpj || '').replace(/\D/g, '');
+  if (!docDigits || docDigits === '00000000000' || docDigits.length < 11) {
+    return { proprietario: null, isFreshOnlineSync: false };
+  }
+
+  const ano = row.anopropriedade
+    ? Number(row.anopropriedade)
+    : (dataMov ? dataMov.getUTCFullYear() : null);
+
+  const nomeRaw = row.nome ? String(row.nome).trim() : null;
+  const nomeLimpo =
+    nomeRaw &&
+    nomeRaw.toUpperCase() !== 'PROPRIETARIO REGISTRADO' &&
+    !nomeRaw.toUpperCase().includes('NAO INFORMAD')
+      ? nomeRaw.toUpperCase()
+      : null;
+
+  return {
+    proprietario: {
+      documento: docDigits,
+      nome: nomeLimpo,
+      dataMovimentacao: dataMov,
+      ano,
+      uf: row.uf ? String(row.uf).trim().toUpperCase() : null,
+      municipio: row.municipio ? String(row.municipio).trim().toUpperCase() : null,
+      ordemOriginal: idx
+    },
+    isFreshOnlineSync
+  };
+}
+
+/**
  * Busca registros na base interna historico_proprietarios (Custo R$ 0,00)
  */
 async function consultarHistoricoBaseInterna(placaLimpa: string): Promise<{
@@ -149,16 +207,6 @@ async function consultarHistoricoBaseInterna(placaLimpa: string): Promise<{
     const proprietarios: ProprietarioCronologico[] = [];
 
     res.rows.forEach((row: any, idx: number) => {
-      const fonteUpper = String(row.fonte || '').toUpperCase();
-      const createdAtMs = row.createdat ? new Date(row.createdat).getTime() : 0;
-      if (
-        (fonteUpper === 'RENACRED' || fonteUpper === 'FETCHBRASIL_ONLINE') &&
-        createdAtMs > 0 &&
-        nowMs - createdAtMs <= freshTtlMs
-      ) {
-        hasFreshOnlineSync = true;
-      }
-
       if (!chassi && row.chassi && String(row.chassi).trim().length >= 10) {
         chassi = String(row.chassi).trim().toUpperCase();
       }
@@ -166,37 +214,13 @@ async function consultarHistoricoBaseInterna(placaLimpa: string): Promise<{
         renavam = String(row.renavam).trim();
       }
 
-      const docDigits = String(row.cpfcnpj || '').replace(/\D/g, '');
-      if (!docDigits || docDigits === '00000000000' || docDigits.length < 11) {
-        return;
+      const mapped = mapearLinhaBaseInterna(row, idx, { nowMs, freshTtlMs });
+      if (mapped.isFreshOnlineSync) {
+        hasFreshOnlineSync = true;
       }
-
-      const dataMov =
-        parseDataFlexivel(row.datamovimentacao) ||
-        parseDataFlexivel(row.datainclusao) ||
-        parseDataFlexivel(row.datalicenciamento);
-
-      const ano = row.anopropriedade
-        ? Number(row.anopropriedade)
-        : (dataMov ? dataMov.getUTCFullYear() : null);
-
-      const nomeRaw = row.nome ? String(row.nome).trim() : null;
-      const nomeLimpo =
-        nomeRaw &&
-        nomeRaw.toUpperCase() !== 'PROPRIETARIO REGISTRADO' &&
-        !nomeRaw.toUpperCase().includes('NAO INFORMAD')
-          ? nomeRaw.toUpperCase()
-          : null;
-
-      proprietarios.push({
-        documento: docDigits,
-        nome: nomeLimpo,
-        dataMovimentacao: dataMov,
-        ano,
-        uf: row.uf ? String(row.uf).trim().toUpperCase() : null,
-        municipio: row.municipio ? String(row.municipio).trim().toUpperCase() : null,
-        ordemOriginal: idx
-      });
+      if (mapped.proprietario) {
+        proprietarios.push(mapped.proprietario);
+      }
     });
 
     if (proprietarios.length === 0) return null;
@@ -370,10 +394,68 @@ async function consultarHistoricoApiExterna(placaLimpa: string): Promise<{
 }
 
 /**
+ * Quando a fonte oficial externa (E2 / historico_proprietario) retorna registros,
+ * usa a timeline externa como autoritativa (preservando ordem e datas reais) e apenas
+ * enriquece campos textuais faltantes (nome/município/UF) a partir da base interna,
+ * sem injetar linhas nem datas legadas/parciais da base interna.
+ */
+export function mesclarHistoricoComFonteOficial(
+  baseInterna: ProprietarioCronologico[],
+  externo: ProprietarioCronologico[]
+): ProprietarioCronologico[] {
+  if (!externo || externo.length === 0) {
+    return baseInterna;
+  }
+
+  const metadadosInternos = new Map<string, { nome: string | null; municipio: string | null; uf: string | null }>();
+  for (const item of baseInterna) {
+    const atual = metadadosInternos.get(item.documento) || { nome: null, municipio: null, uf: null };
+    if (!atual.nome && item.nome) atual.nome = item.nome;
+    if (!atual.municipio && item.municipio) atual.municipio = item.municipio;
+    if (!atual.uf && item.uf) atual.uf = item.uf;
+    metadadosInternos.set(item.documento, atual);
+  }
+
+  return externo.map((item) => {
+    const meta = metadadosInternos.get(item.documento);
+    return {
+      ...item,
+      nome: item.nome || meta?.nome || null,
+      municipio: item.municipio || meta?.municipio || null,
+      uf: item.uf || meta?.uf || null
+    };
+  });
+}
+
+/**
+ * Avalia se um positivo detectado na base interna está incompleto e exige consulta à fonte oficial (E2).
+ * Exige dataMovimentacao real tanto na seguradora quanto no proprietário imediatamente anterior
+ * (garantindo ordenação cronológica confiável e evitando deslocamento do segurado).
+ */
+export function isPositivoIncompletoNaBase(
+  timeline: ProprietarioCronologico[],
+  deteccoes: Array<{ seguradoraIdx: number }>
+): boolean {
+  return (
+    deteccoes.length > 0 &&
+    deteccoes.some((d) => {
+      const segProp = timeline[d.seguradoraIdx];
+      const antProp = d.seguradoraIdx > 0 ? timeline[d.seguradoraIdx - 1] : null;
+      return (
+        !antProp ||
+        !segProp.dataMovimentacao ||
+        !antProp.dataMovimentacao ||
+        (!antProp.municipio && !antProp.uf)
+      );
+    })
+  );
+}
+
+/**
  * Ordena cronologicamente (do mais antigo para o mais recente) e unifica posses consecutivas do mesmo documento.
  * Preserva posses distintas da mesma seguradora em anos/eventos separados (quando houve outro proprietário entre elas).
  */
-function construirLinhaDoTempoCronologica(lista: ProprietarioCronologico[]): ProprietarioCronologico[] {
+export function construirLinhaDoTempoCronologica(lista: ProprietarioCronologico[]): ProprietarioCronologico[] {
   const docsComDataExata = new Set<string>();
   const melhoresDadosPorDoc = new Map<string, { nome: string | null; municipio: string | null; uf: string | null }>();
 
@@ -546,13 +628,10 @@ async function montarOcorrenciaDaTimeline(
     if (!seguradoUf && fb.uf) seguradoUf = fb.uf;
   }
 
-  // Data do Sinistro: 30 dias antes da posse real da seguradora; no fallback sem data exata, deixar vazio ""
-  let dataSinistroCalculada = '';
-  if (seguradoraProp.dataMovimentacao) {
-    dataSinistroCalculada = calcularDataSinistro30DiasAntes(seguradoraProp.dataMovimentacao) || '';
-  } else if (!isModoFallback && seguradoraProp.ano) {
-    dataSinistroCalculada = calcularDataSinistro30DiasAntes(new Date(Date.UTC(seguradoraProp.ano, 0, 1, 12, 0, 0))) || '';
-  }
+  // Data do Sinistro: exatamente 30 dias antes da posse real da seguradora; sem dataMovimentacao real, deixar vazio ""
+  const dataSinistroCalculada = seguradoraProp.dataMovimentacao
+    ? calcularDataSinistro30DiasAntes(seguradoraProp.dataMovimentacao) || ''
+    : '';
 
   // Cidade/UF extraída do proprietário imediatamente anterior; se inexistente, deixar vazio ""
   const cidadeUfFinal =
@@ -722,13 +801,7 @@ class E24Service {
     let timeline = construirLinhaDoTempoCronologica(proprietariosBrutos);
     let deteccoes = await detectarTodasSeguradorasNaTimeline(timeline);
 
-    const positivoIncompletoNaBase =
-      deteccoes.length > 0 &&
-      deteccoes.some((d) => {
-        const segProp = timeline[d.seguradoraIdx];
-        const antProp = d.seguradoraIdx > 0 ? timeline[d.seguradoraIdx - 1] : null;
-        return !antProp || !segProp.dataMovimentacao || (!antProp.municipio && !antProp.uf);
-      });
+    const positivoIncompletoNaBase = isPositivoIncompletoNaBase(timeline, deteccoes);
 
     const precisaConsultarFonteExterna =
       proprietariosBrutos.length === 0 ||
@@ -737,11 +810,11 @@ class E24Service {
 
     if (precisaConsultarFonteExterna) {
       logger.info(
-        `[E24 BDVII] Consultando fonte online (com cache compartilhado Redis/single-flight) para ${placaLimpa} (interno=${proprietariosBrutos.length}, deteccoes=${deteccoes.length}, freshOnlineSync=${hasFreshOnlineSync})`
+        `[E24 BDVII] Consultando fonte online (com cache compartilhado Redis/single-flight) para ${placaLimpa} (interno=${proprietariosBrutos.length}, deteccoes=${deteccoes.length}, freshOnlineSync=${hasFreshOnlineSync}, incompleto=${positivoIncompletoNaBase})`
       );
       try {
         const externo = await consultarHistoricoApiExterna(placaLimpa);
-        proprietariosBrutos = [...proprietariosBrutos, ...externo.proprietarios];
+        proprietariosBrutos = mesclarHistoricoComFonteOficial(proprietariosBrutos, externo.proprietarios);
         if (!chassiHistorico && externo.chassi) chassiHistorico = externo.chassi;
         if (!renavamHistorico && externo.renavam) renavamHistorico = externo.renavam;
         fonteHistorico = externo.origemFonte === 'FONTE_EXTERNA' ? 'API_HISTORICO_PROPRIETARIO' : 'BASE_INTERNA_RENACRED';

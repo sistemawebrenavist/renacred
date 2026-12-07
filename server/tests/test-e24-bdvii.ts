@@ -12,6 +12,14 @@ import {
 import { normalizeE1, normalizeE3, normalizeE5, normalizeE24 } from '../src/services/productNormalizers';
 import { isFetchBrasilNotFound } from '../src/services/fetchbrasil.service';
 import { sharedFetchBrasilCache } from '../src/services/sharedFetchBrasilCache.service';
+import {
+  mapearLinhaBaseInterna,
+  construirLinhaDoTempoCronologica,
+  mesclarHistoricoComFonteOficial,
+  isPositivoIncompletoNaBase,
+  ProprietarioCronologico
+} from '../src/services/e24Service';
+import { parseDataFlexivel } from '../src/utils/susepHelper';
 
 async function runTests() {
   console.log('=== TESTES UNITÁRIOS PRODUTO E24 (BDVII) ===');
@@ -186,6 +194,124 @@ async function runTests() {
   assert.strictEqual(fetchCount, 1, 'Chamadas simultâneas devem executar fetcher apenas 1 vez');
   assert.strictEqual(r1.custoOrigem + r2.custoOrigem, 0.17, 'Custo total na origem deve ser 1x R$ 0,17');
   console.log(`12. Single-Flight Simultâneo (${r1.origemFonte} + ${r2.origemFonte}, fetchCount=${fetchCount}): OK`);
+
+  // 13. Regressão AVY4C31: datainclusao/datalicenciamento NUNCA podem substituir datamovimentacao
+  const nowMs = new Date('2026-12-05T21:41:04.859Z').getTime();
+  const mappedHdiSemDataMov = mapearLinhaBaseInterna(
+    {
+      cpfcnpj: '29980158001471',
+      nome: 'HDI SEGUROS S.A.',
+      datamovimentacao: null,
+      datainclusao: '2026-12-05T10:00:00.000Z',
+      datalicenciamento: '2026-11-01',
+      anopropriedade: 2018,
+      uf: 'PR',
+      municipio: 'CURITIBA',
+      fonte: 'RENACRED',
+      createdat: '2026-12-05T10:00:00.000Z'
+    },
+    0,
+    { nowMs, freshTtlMs: 86400 * 1000 }
+  );
+  assert.strictEqual(mappedHdiSemDataMov.proprietario?.dataMovimentacao, null, 'datainclusao não pode virar dataMovimentacao');
+  assert.strictEqual(mappedHdiSemDataMov.isFreshOnlineSync, false, 'Registro sem datamovimentacao não pode contar como freshOnlineSync');
+
+  const mappedFelipe = mapearLinhaBaseInterna(
+    {
+      cpfcnpj: '29063292000193',
+      nome: 'FELIPE ALVES COSTA',
+      datamovimentacao: '2020-06-15',
+      anopropriedade: 2020,
+      uf: 'SP',
+      municipio: 'SAO PAULO',
+      fonte: 'RENACRED',
+      createdat: '2026-12-05T10:00:00.000Z'
+    },
+    1,
+    { nowMs, freshTtlMs: 86400 * 1000 }
+  );
+  assert.strictEqual(mappedFelipe.isFreshOnlineSync, true, 'Registro recente com datamovimentacao válida conta como freshOnlineSync');
+
+  const baseInternaIncompleta = [mappedHdiSemDataMov.proprietario!, mappedFelipe.proprietario!];
+  const timelineIncompleta = construirLinhaDoTempoCronologica(baseInternaIncompleta);
+  const idxHdiIncompleta = timelineIncompleta.findIndex((p) => p.documento === '29980158001471');
+  assert.strictEqual(
+    isPositivoIncompletoNaBase(timelineIncompleta, [{ seguradoraIdx: idxHdiIncompleta }]),
+    true,
+    'HDI sem datamovimentacao deve marcar positivoIncompletoNaBase=true para acionar fonte E2'
+  );
+  console.log('13. Regressão AVY4C31 (ignora datainclusao + exige consulta E2 quando datamovimentacao é nula): OK');
+
+  // 14. Regressão AVY4C31: mesclagem com fonte oficial E2 preserva 28/02/2018 -> 29/01/2018 e segurado MAUROSEG (PATO BRANCO / PR)
+  const historicoOficialE2: ProprietarioCronologico[] = [
+    {
+      documento: '08411207000160',
+      nome: 'M. L. MATIAS ENGENHARIA E PROMOCAO DE VENDAS LTDA',
+      dataMovimentacao: parseDataFlexivel('14/09/2012'),
+      ano: 2012,
+      uf: 'PR',
+      municipio: 'PINHAIS',
+      ordemOriginal: 5
+    },
+    {
+      documento: '07450626000149',
+      nome: 'AGVEL COMERCIO DE VEICULOS LTDA',
+      dataMovimentacao: parseDataFlexivel('05/10/2016'),
+      ano: 2016,
+      uf: 'PR',
+      municipio: 'PATO BRANCO',
+      ordemOriginal: 4
+    },
+    {
+      documento: '02953142000107',
+      nome: 'MAUROSEG CORRETORA DE SEGUROS SOCIEDADE SIMPLES LTDA',
+      dataMovimentacao: parseDataFlexivel('24/03/2017'),
+      ano: 2017,
+      uf: 'PR',
+      municipio: 'PATO BRANCO',
+      ordemOriginal: 3
+    },
+    {
+      documento: '29980158001471',
+      nome: 'HDI SEGUROS S.A.',
+      dataMovimentacao: parseDataFlexivel('28/02/2018'),
+      ano: 2018,
+      uf: 'PR',
+      municipio: 'CURITIBA',
+      ordemOriginal: 2
+    },
+    {
+      documento: '29063292000193',
+      nome: 'FELIPE ALVES COSTA',
+      dataMovimentacao: parseDataFlexivel('15/06/2020'),
+      ano: 2020,
+      uf: 'SP',
+      municipio: 'SAO PAULO',
+      ordemOriginal: 1
+    }
+  ];
+
+  const mesclado = mesclarHistoricoComFonteOficial(baseInternaIncompleta, historicoOficialE2);
+  const timelineOficial = construirLinhaDoTempoCronologica(mesclado);
+  const hdis = timelineOficial
+    .map((p, idx) => ({ p, idx }))
+    .filter(({ p }) => p.documento === '29980158001471');
+
+  assert.strictEqual(hdis.length, 1, 'Não pode duplicar ocorrência da HDI ao mesclar com base interna');
+  const hdiIdx = hdis[0].idx;
+  const seguradoAnterior = timelineOficial[hdiIdx - 1];
+  const dataSinistroAvy = calcularDataSinistro30DiasAntes(timelineOficial[hdiIdx].dataMovimentacao);
+
+  assert.strictEqual(dataSinistroAvy, '29/01/2018', '30 dias antes de 28/02/2018 deve ser 29/01/2018');
+  assert.strictEqual(seguradoAnterior.documento, '02953142000107', 'Segurado anterior deve ser MAUROSEG, nunca FELIPE ALVES COSTA');
+  assert.strictEqual(seguradoAnterior.municipio, 'PATO BRANCO');
+  assert.strictEqual(seguradoAnterior.uf, 'PR');
+  assert.strictEqual(
+    isPositivoIncompletoNaBase(timelineOficial, [{ seguradoraIdx: hdiIdx }]),
+    false,
+    'Timeline completa com datamovimentacao real deve ser aceita sem re-consulta'
+  );
+  console.log(`14. Regressão AVY4C31 (HDI 28/02/2018 -> Sinistro ${dataSinistroAvy} | Segurado ${seguradoAnterior.nome} | ${seguradoAnterior.municipio}/${seguradoAnterior.uf}): OK`);
 
   console.log('\n✅ TODOS OS TESTES E24 BDVII PASSARAM COM SUCESSO!');
 }
