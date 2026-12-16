@@ -32,7 +32,7 @@ export const SERVER_PRODUCTS: ServerProductConfig[] = [
     category: 'veicular',
     inputType: 'placa',
     apiPrimary: 'historico_proprietario',
-    apiContingencies: ['historico_proprietario:gravame'],
+    apiContingencies: ['historico_proprietario:gravame', 'renavam_historico_atpve'],
     defaultCost: 0.17,
     defaultPrice: 5.00,
     slugAliases: ['historico-proprietario', 'veicular-proprietarios']

@@ -650,11 +650,99 @@ export class FetchBrasilService {
   }
 
   /**
+   * Adapta o retorno da API `renavam_historico_atpve` (array `ocorrencias`)
+   * para o layout oficial do produto E2 (`historico` + `proprietario_atual`).
+   */
+  private adaptAtpveToProprietarioData(rawData: any, cleanPlaca: string): any {
+    const formatDocumento = (rawDoc: any): string => {
+      const digits = String(rawDoc || '').replace(/\D/g, '');
+      if (digits.length === 11) {
+        return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
+      }
+      if (digits.length === 14) {
+        return `${digits.slice(0, 2)}.${digits.slice(2, 5)}.${digits.slice(5, 8)}/${digits.slice(8, 12)}-${digits.slice(12)}`;
+      }
+      return String(rawDoc || '').trim();
+    };
+
+    const ocorrenciasRaw = Array.isArray(rawData?.ocorrencias) ? rawData.ocorrencias : [];
+    const ocorrenciasValidas = ocorrenciasRaw.filter(
+      (o: any) => !String(o?.desc_intencao_venda || '').toLowerCase().includes('cancelad')
+    );
+
+    const mapped: HistoricoProprietarioItem[] = ocorrenciasValidas.map((o: any, idx: number) => {
+      const digits = String(o?.numero_documento || '').replace(/\D/g, '');
+      const tipoDescUpper = String(o?.tipo_documento_descricao || '').toUpperCase();
+      const isCnpj = digits.length === 14 || String(o?.tipo_documento || '') === '2' || tipoDescUpper.includes('CNPJ');
+      const tipo = isCnpj ? 'Pessoa jurídica' : 'Pessoa física';
+
+      const rawMun = String(o?.cod_municipio_descricao || '').trim();
+      const ufFromMun = rawMun.includes('/') ? (rawMun.split('/').pop() || '').trim().toUpperCase() : '';
+      const municipio = rawMun.includes('/') ? rawMun.split('/').slice(0, -1).join('/').trim() : rawMun;
+      const uf = String(o?.uf_registro || o?.uf_comprador || ufFromMun || '').trim().toUpperCase();
+
+      const dataHoraStr = String(o?.data_hora_registro || '').trim();
+      const [dhData = '', dhHora = ''] = dataHoraStr ? dataHoraStr.split(/\s+/) : [];
+      const data = String(o?.dt_registro || dhData || '').trim();
+      const hora = String(o?.hora_registro || dhHora || '').trim();
+
+      return {
+        ordem: idx + 1,
+        documento: formatDocumento(o?.numero_documento),
+        tipo,
+        nome: '',
+        data,
+        hora,
+        uf,
+        municipio,
+        evento: null,
+        atual: false,
+      };
+    });
+
+    // Ordenação cronológica ascendente (mais antiga -> mais recente)
+    mapped.sort((a, b) => this.parseDataHora(a.data, a.hora) - this.parseDataHora(b.data, b.hora));
+
+    const historicoOrdenado: HistoricoProprietarioItem[] = mapped.map((item, idx) => ({
+      ...item,
+      ordem: idx + 1,
+      atual: idx === mapped.length - 1,
+    }));
+
+    const ultimo = historicoOrdenado.length > 0 ? historicoOrdenado[historicoOrdenado.length - 1] : undefined;
+    const proprietarioAtual: ProprietarioAtual | undefined = ultimo
+      ? {
+          nome: ultimo.nome,
+          documento: ultimo.documento,
+          tipo: ultimo.tipo,
+          evento: null,
+          uf: ultimo.uf,
+          municipio: ultimo.municipio,
+        }
+      : undefined;
+
+    return {
+      success: true,
+      placa: String(rawData?.placa || rawData?.veiculo?.placa || cleanPlaca).toUpperCase(),
+      renavam: String(rawData?.renavam || rawData?.veiculo?.renavam || ''),
+      consulta_em: rawData?.api_central?.timestamp || new Date().toISOString(),
+      total: historicoOrdenado.length,
+      proprietario_atual: proprietarioAtual,
+      historico: historicoOrdenado,
+      message: historicoOrdenado.length === 0
+        ? 'Nenhum histórico de proprietários encontrado para a placa informada.'
+        : null,
+      api_central: rawData?.api_central,
+    };
+  }
+
+  /**
    * Consulta Histórico de Proprietários Veiculares por Placa (PRODUTO E2)
    * A API externa devolve decrescente (mais recente primeiro).
    * Esta função reordena a lista cronologicamente da DATA MAIS ANTIGA para a MAIS RECENTE.
-   * Em caso de falha da API primária (R$ 0,17), aciona automaticamente o fallback
-   * `historico_proprietario&combaseem=gravame` (R$ 0,15) com higienização do campo `evento`.
+   * Em caso de falha da API primária (R$ 0,17), aciona automaticamente o 1º fallback
+   * `historico_proprietario&combaseem=gravame` (R$ 0,15) e o 2º fallback
+   * `renavam_historico_atpve` (R$ 0,15) adaptado para o mesmo layout do E2.
    */
   async consultarHistoricoProprietario(placa: string): Promise<FetchBrasilProprietarioResponse> {
     const cleanPlaca = placa.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -679,26 +767,29 @@ export class FetchBrasilService {
       return await this.veicularInFlight.get(cleanPlaca)!;
     }
 
-    // 3. Executar chamada com cascata de contingência (Primário -> Fallback Gravame)
+    // 3. Executar chamada com cascata de contingência (Primário -> Fallback Gravame -> Fallback ATPV-e)
     const fetchPromise = (async () => {
       const startTime = Date.now();
-      const strategies: Array<{ label: string; combaseem?: string; custoInterno: number }> = [
-        { label: 'PRIMÁRIO', custoInterno: 0.17 },
-        { label: 'FALLBACK_GRAVAME', combaseem: 'gravame', custoInterno: 0.15 },
+      const strategies: Array<{ label: string; api: string; combaseem?: string; custoInterno: number }> = [
+        { label: 'PRIMÁRIO', api: 'historico_proprietario', custoInterno: 0.17 },
+        { label: 'FALLBACK_GRAVAME', api: 'historico_proprietario', combaseem: 'gravame', custoInterno: 0.15 },
+        { label: 'FALLBACK_ATPVE', api: 'renavam_historico_atpve', custoInterno: 0.15 },
       ];
       let lastError: any = null;
       let notFoundResult: FetchBrasilProprietarioResponse | null = null;
 
       for (const strategy of strategies) {
         try {
-          const isFallback = Boolean(strategy.combaseem);
+          const isGravameFallback = strategy.combaseem === 'gravame';
+          const isAtpveFallback = strategy.api === 'renavam_historico_atpve';
+          const isFallback = isGravameFallback || isAtpveFallback;
           logger.info(
-            `[FETCHBRASIL] [${strategy.label}] Consultando histórico de proprietários para placa: ${cleanPlaca}${isFallback ? ' (combaseem=gravame)' : ''}`
+            `[FETCHBRASIL] [${strategy.label}] Consultando histórico de proprietários para placa: ${cleanPlaca}${isGravameFallback ? ' (combaseem=gravame)' : isAtpveFallback ? ' (renavam_historico_atpve)' : ''}`
           );
 
           const params: Record<string, string> = {
             token: this.token,
-            api: 'historico_proprietario',
+            api: strategy.api,
             query: cleanPlaca,
           };
           if (strategy.combaseem) {
@@ -726,7 +817,7 @@ export class FetchBrasilService {
                   query_fornecida: cleanPlaca,
                   timestamp: new Date().toISOString(),
                   custo_interno: strategy.custoInterno,
-                  ...(isFallback ? { fallback_utilizado: strategy.combaseem } : {}),
+                  ...(isGravameFallback ? { fallback_utilizado: 'gravame' } : isAtpveFallback ? { fallback_utilizado: 'renavam_historico_atpve' } : {}),
                 }
               };
             }
@@ -745,7 +836,7 @@ export class FetchBrasilService {
             (rawData.error && rawData.error !== '0' && rawData.error !== false && !isFetchBrasilNotFound(rawData, response.status))
           ) {
             const warnMsg = extractFetchBrasilMessage(rawData) || 'Resposta inválida do provedor';
-            logger.warn(`[FETCHBRASIL] [${strategy.label}] Endpoint historico_proprietario retornou erro/resolve_failed: ${warnMsg}`);
+            logger.warn(`[FETCHBRASIL] [${strategy.label}] Endpoint ${strategy.api} retornou erro/resolve_failed: ${warnMsg}`);
             lastError = new Error(warnMsg);
             continue;
           }
@@ -753,7 +844,11 @@ export class FetchBrasilService {
           const processingTime = Date.now() - startTime;
           logger.info(`[FETCHBRASIL] [${strategy.label}] Sucesso na consulta de proprietários (${processingTime}ms) para ${cleanPlaca}`);
 
-          const cleanRawData = isFallback ? this.sanitizeGravameProprietarioData(rawData) : rawData;
+          const cleanRawData = isAtpveFallback
+            ? this.adaptAtpveToProprietarioData(rawData, cleanPlaca)
+            : isGravameFallback
+              ? this.sanitizeGravameProprietarioData(rawData)
+              : rawData;
           let historicoOrdenado: HistoricoProprietarioItem[] = [];
 
           if (cleanRawData && Array.isArray(cleanRawData.historico)) {
@@ -797,7 +892,7 @@ export class FetchBrasilService {
               query_fornecida: cleanPlaca,
               timestamp: cleanRawData?.api_central?.timestamp || new Date().toISOString(),
               custo_interno: strategy.custoInterno,
-              ...(isFallback ? { fallback_utilizado: strategy.combaseem } : {}),
+              ...(isGravameFallback ? { fallback_utilizado: 'gravame' } : isAtpveFallback ? { fallback_utilizado: 'renavam_historico_atpve' } : {}),
             }
           };
 
@@ -1231,11 +1326,14 @@ export class FetchBrasilService {
         }
       }
 
-      // Higienização do fallback gravame, ordenação cronológica e enriquecimento CNPJ para E2 (Histórico de Proprietários)
+      // Higienização/adaptação de fallbacks (gravame e ATPV-e), ordenação cronológica e enriquecimento CNPJ para E2
       if (product.code === 'E2' && rawData && !rawData.isNotFound) {
-        if (successfulEndpoint === 'historico_proprietario:gravame') {
+        if (successfulEndpoint === 'renavam_historico_atpve') {
+          rawData = this.adaptAtpveToProprietarioData(rawData, cleanQuery.replace(/[^a-zA-Z0-9]/g, '').toUpperCase());
+        } else if (successfulEndpoint === 'historico_proprietario:gravame') {
           rawData = this.sanitizeGravameProprietarioData(rawData);
         }
+        const hideEvent = successfulEndpoint === 'historico_proprietario:gravame' || successfulEndpoint === 'renavam_historico_atpve';
         if (Array.isArray(rawData.historico)) {
           rawData = {
             ...rawData,
@@ -1244,7 +1342,7 @@ export class FetchBrasilService {
               .map((item: any, idx: number) => ({
                 ...item,
                 ordem: idx + 1,
-                ...(successfulEndpoint === 'historico_proprietario:gravame' ? { evento: null } : {}),
+                ...(hideEvent ? { evento: null } : {}),
               })),
           };
         }

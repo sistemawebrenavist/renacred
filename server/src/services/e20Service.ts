@@ -482,7 +482,7 @@ export class E20Service {
     const e5Result: any = e5Settled.status === 'fulfilled' ? e5Settled.value : null;
     const e2Result: any = e2Settled.status === 'fulfilled' ? e2Settled.value : null;
 
-    if (e2Result?.providerUsed === 'historico_proprietario:gravame') {
+    if (e2Result?.providerUsed === 'historico_proprietario:gravame' || e2Result?.providerUsed === 'renavam_historico_atpve') {
       custoInternoTotal = Number((custoInternoTotal - 0.02).toFixed(2));
     }
 
