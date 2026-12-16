@@ -300,6 +300,10 @@ export async function syncVeicularToInfosinistros(
     if (listaItens.length > 0) {
       for (const item of listaItens) {
         const rawDoc = String(item.documento || item.cpfcnpj || '').trim();
+        // Não gravar documentos mascarados (ex: 091.***.***-** vindos do fallback ATPV-e) na tabela historico_proprietarios
+        if (rawDoc.includes('*')) {
+          continue;
+        }
         const docLimpo = rawDoc.replace(/\D/g, '') || '00000000000';
         const tipoDoc = docLimpo.length === 11 ? 'CPF' : docLimpo.length === 14 ? 'CNPJ' : 'DOC';
         const nomeFinal = String(item.nome || item.razao_social || 'PROPRIETARIO REGISTRADO').trim().toUpperCase();
@@ -316,7 +320,13 @@ export async function syncVeicularToInfosinistros(
           )
           ON CONFLICT (placa, cpfcnpj, anopropriedade)
           DO UPDATE SET
-            nome = EXCLUDED.nome,
+            nome = CASE
+              WHEN EXCLUDED.nome IN ('***', 'PROPRIETARIO REGISTRADO')
+                AND historico_proprietarios.nome IS NOT NULL
+                AND TRIM(historico_proprietarios.nome) != ''
+              THEN historico_proprietarios.nome
+              ELSE EXCLUDED.nome
+            END,
             chassi = COALESCE(EXCLUDED.chassi, historico_proprietarios.chassi),
             renavam = COALESCE(EXCLUDED.renavam, historico_proprietarios.renavam),
             uf = COALESCE(EXCLUDED.uf, historico_proprietarios.uf),

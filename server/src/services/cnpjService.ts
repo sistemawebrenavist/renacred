@@ -282,3 +282,102 @@ export async function enrichProprietariosWithCnpj(data: any): Promise<void> {
     }
   }
 }
+
+/**
+ * Mascara um CPF mantendo apenas os 3 primeiros dígitos (ex: 091.***.***-**).
+ */
+export function maskCpfThreeDigits(doc?: string | null): string {
+  const digits = String(doc || '').replace(/\D/g, '');
+  if (digits.length === 11) {
+    return `${digits.slice(0, 3)}.***.***-**`;
+  }
+  return String(doc || '').trim();
+}
+
+/**
+ * Enriquece e mascara proprietários vindos do fallback `renavam_historico_atpve`:
+ * - CNPJ (14 dígitos): resolve Razão Social via base interna / BrasilAPI / ReceitaWS (mantém CNPJ completo; se sem nome, '***').
+ * - CPF (11 dígitos): consulta o nome na base interna `historico_proprietarios`; se não encontrado, define '***';
+ *   em seguida mascara o CPF exibindo apenas os 3 dígitos iniciais (ex: `091.***.***-**`).
+ */
+export async function enrichAtpveProprietarios(data: any): Promise<void> {
+  if (!data) return;
+
+  const targets: any[] = [];
+  if (data.proprietario_atual && typeof data.proprietario_atual === 'object') {
+    targets.push(data.proprietario_atual);
+  }
+  if (Array.isArray(data.historico)) {
+    for (const entry of data.historico) {
+      if (entry && typeof entry === 'object') {
+        targets.push(entry);
+      }
+    }
+  }
+
+  if (targets.length === 0) return;
+
+  // 1. Coletar CPFs únicos (11 dígitos) antes de mascarar para buscar nome na base interna
+  const uniqueCpfs = Array.from(
+    new Set(
+      targets
+        .map((t) => String(t.documento || t.cpfcnpj || '').replace(/\D/g, ''))
+        .filter((d) => d.length === 11)
+    )
+  );
+
+  const cpfNameMap = new Map<string, string>();
+  if (uniqueCpfs.length > 0) {
+    try {
+      if (infoPool && typeof infoPool.query === 'function') {
+        const dbRes = await infoPool.query(
+          `SELECT DISTINCT ON (cpfcnpj) cpfcnpj, nome
+           FROM historico_proprietarios
+           WHERE cpfcnpj = ANY($1::text[])
+             AND nome IS NOT NULL
+             AND TRIM(nome) != ''
+             AND TRIM(nome) != '***'
+             AND UPPER(TRIM(nome)) != 'PROPRIETARIO REGISTRADO'
+             AND nome NOT ILIKE '%NAO INFORMADO%'
+             AND nome NOT ILIKE '%NÃO INFORMADO%'
+           ORDER BY cpfcnpj, createdat DESC`,
+          [uniqueCpfs]
+        );
+        for (const row of dbRes.rows || []) {
+          const cpfKey = String(row.cpfcnpj || '').replace(/\D/g, '');
+          const nomeVal = String(row.nome || '').trim().toUpperCase();
+          if (cpfKey.length === 11 && nomeVal) {
+            cpfNameMap.set(cpfKey, nomeVal);
+          }
+        }
+      }
+    } catch (err: any) {
+      logger.warn(`[ATPVE ENRICH] Erro ao buscar nomes de CPF na base interna: ${err.message}`);
+    }
+  }
+
+  // 2. Resolver Razão Social para todos os CNPJs (14 dígitos)
+  await enrichProprietariosWithCnpj(data);
+
+  // 3. Aplicar nomes (ou '***') e mascarar CPFs para apenas os 3 primeiros dígitos
+  for (const item of targets) {
+    const rawDoc = String(item.documento || item.cpfcnpj || '').trim();
+    const digits = rawDoc.replace(/\D/g, '');
+
+    if (digits.length === 11) {
+      const nomeBase = cpfNameMap.get(digits);
+      item.nome = nomeBase || '***';
+      item.documento = maskCpfThreeDigits(digits);
+    } else if (digits.length === 14) {
+      const currentNome = String(item.nome || item.razao_social || '').trim();
+      if (!currentNome) {
+        item.nome = '***';
+      }
+    } else {
+      const currentNome = String(item.nome || item.razao_social || '').trim();
+      if (!currentNome) {
+        item.nome = '***';
+      }
+    }
+  }
+}

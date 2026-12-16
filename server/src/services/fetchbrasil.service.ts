@@ -3,7 +3,7 @@ import axios, { AxiosInstance } from 'axios';
 import { logger } from '../utils/logger';
 import { findServerProduct, ServerProductConfig } from '../config/productsCatalog';
 import { normalizeProductResult, NormalizedResult } from './productNormalizers';
-import { enrichProprietariosWithCnpj } from './cnpjService';
+import { enrichProprietariosWithCnpj, enrichAtpveProprietarios } from './cnpjService';
 import { sharedFetchBrasilCache } from './sharedFetchBrasilCache.service';
 import { prisma } from '../config/database';
 import { QueryStatus } from '../types/database';
@@ -674,7 +674,7 @@ export class FetchBrasilService {
       const digits = String(o?.numero_documento || '').replace(/\D/g, '');
       const tipoDescUpper = String(o?.tipo_documento_descricao || '').toUpperCase();
       const isCnpj = digits.length === 14 || String(o?.tipo_documento || '') === '2' || tipoDescUpper.includes('CNPJ');
-      const tipo = isCnpj ? 'Pessoa jurídica' : 'Pessoa física';
+      const tipo = isCnpj ? 'Pessoa juridica' : 'Pessoa fisica';
 
       const rawMun = String(o?.cod_municipio_descricao || '').trim();
       const ufFromMun = rawMun.includes('/') ? (rawMun.split('/').pop() || '').trim().toUpperCase() : '';
@@ -870,11 +870,18 @@ export class FetchBrasilService {
             }));
           }
 
-          // Enriquecimento inteligente de Razão Social para registros com CNPJ
-          await enrichProprietariosWithCnpj({
-            proprietario_atual: cleanRawData?.proprietario_atual,
-            historico: historicoOrdenado,
-          });
+          // Enriquecimento de proprietários (ATPV-e: base interna + máscara CPF 3 dígitos + '***' | demais: CNPJ)
+          if (isAtpveFallback) {
+            await enrichAtpveProprietarios({
+              proprietario_atual: cleanRawData?.proprietario_atual,
+              historico: historicoOrdenado,
+            });
+          } else {
+            await enrichProprietariosWithCnpj({
+              proprietario_atual: cleanRawData?.proprietario_atual,
+              historico: historicoOrdenado,
+            });
+          }
 
           const result: FetchBrasilProprietarioResponse = {
             success: cleanRawData?.success !== false,
@@ -1346,7 +1353,11 @@ export class FetchBrasilService {
               })),
           };
         }
-        await enrichProprietariosWithCnpj(rawData);
+        if (successfulEndpoint === 'renavam_historico_atpve') {
+          await enrichAtpveProprietarios(rawData);
+        } else {
+          await enrichProprietariosWithCnpj(rawData);
+        }
       }
 
       // Normalização pericial e higienização de dados
