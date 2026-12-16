@@ -92,6 +92,10 @@ export const consultarVeicularWeb = async (req: any, res: Response) => {
                           Number(company?.creditLimit) >= 999999;
     const finalCost = isMasterAdmin ? 0 : eligibility.price;
 
+    const custoInternoE2 = (result as any).api_central?.cache_interno
+      ? 0
+      : ((result as any).api_central?.custo_interno ?? 0.17);
+
     // 3. Registrar a consulta no banco de dados identificando PRODUTO E2
     const queryRecord = await prisma.query.create({
       data: {
@@ -107,6 +111,7 @@ export const consultarVeicularWeb = async (req: any, res: Response) => {
           product: 'E2',
           productName: 'Histórico de Proprietários',
           placa: cleanPlaca,
+          custoInterno: custoInternoE2,
         },
         resultData: result as any,
       }
@@ -271,7 +276,13 @@ export const consultarVeicularApiV1 = async (req: any, res: Response) => {
         cost: queryCost,
         totalDeclaracoes: totalRegistros,
         processingTimeMs: responseTimeMs,
-        requestData: { product: 'E2', placa: cleanPlaca, custoInterno: (result as any).api_central?.cache_interno ? 0 : 0.17 },
+        requestData: {
+          product: 'E2',
+          placa: cleanPlaca,
+          custoInterno: (result as any).api_central?.cache_interno
+            ? 0
+            : ((result as any).api_central?.custo_interno ?? 0.17),
+        },
         resultData: result as any,
       }
     });

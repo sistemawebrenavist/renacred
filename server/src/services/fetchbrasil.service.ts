@@ -624,9 +624,37 @@ export class FetchBrasilService {
   }
 
   /**
+   * Sanitiza payloads vindos do fallback `historico_proprietario&combaseem=gravame`,
+   * removendo o campo `evento` (que expõe textos de gravame/agente financeiro) tanto
+   * em `proprietario_atual` quanto em todos os itens de `historico`.
+   */
+  private sanitizeGravameProprietarioData(rawData: any): any {
+    if (!rawData || typeof rawData !== 'object') return rawData;
+
+    const sanitized: any = { ...rawData };
+
+    if (sanitized.proprietario_atual && typeof sanitized.proprietario_atual === 'object') {
+      sanitized.proprietario_atual = {
+        ...sanitized.proprietario_atual,
+        evento: null,
+      };
+    }
+
+    if (Array.isArray(sanitized.historico)) {
+      sanitized.historico = sanitized.historico.map((item: any) =>
+        item && typeof item === 'object' ? { ...item, evento: null } : item
+      );
+    }
+
+    return sanitized;
+  }
+
+  /**
    * Consulta Histórico de Proprietários Veiculares por Placa (PRODUTO E2)
    * A API externa devolve decrescente (mais recente primeiro).
    * Esta função reordena a lista cronologicamente da DATA MAIS ANTIGA para a MAIS RECENTE.
+   * Em caso de falha da API primária (R$ 0,17), aciona automaticamente o fallback
+   * `historico_proprietario&combaseem=gravame` (R$ 0,15) com higienização do campo `evento`.
    */
   async consultarHistoricoProprietario(placa: string): Promise<FetchBrasilProprietarioResponse> {
     const cleanPlaca = placa.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -651,70 +679,86 @@ export class FetchBrasilService {
       return await this.veicularInFlight.get(cleanPlaca)!;
     }
 
-    // 3. Executar chamada com resiliência
+    // 3. Executar chamada com cascata de contingência (Primário -> Fallback Gravame)
     const fetchPromise = (async () => {
       const startTime = Date.now();
-      const maxAttempts = 2;
+      const strategies: Array<{ label: string; combaseem?: string; custoInterno: number }> = [
+        { label: 'PRIMÁRIO', custoInterno: 0.17 },
+        { label: 'FALLBACK_GRAVAME', combaseem: 'gravame', custoInterno: 0.15 },
+      ];
       let lastError: any = null;
+      let notFoundResult: FetchBrasilProprietarioResponse | null = null;
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      for (const strategy of strategies) {
         try {
-          if (attempt > 1) {
-            logger.info(`[FETCHBRASIL] Tentativa de retry ${attempt}/${maxAttempts} para placa: ${cleanPlaca}...`);
-            await new Promise((r) => setTimeout(r, 1200));
-          } else {
-            logger.info(`[FETCHBRASIL] Consultando histórico de proprietários para placa: ${cleanPlaca}`);
+          const isFallback = Boolean(strategy.combaseem);
+          logger.info(
+            `[FETCHBRASIL] [${strategy.label}] Consultando histórico de proprietários para placa: ${cleanPlaca}${isFallback ? ' (combaseem=gravame)' : ''}`
+          );
+
+          const params: Record<string, string> = {
+            token: this.token,
+            api: 'historico_proprietario',
+            query: cleanPlaca,
+          };
+          if (strategy.combaseem) {
+            params.combaseem = strategy.combaseem;
           }
 
-          const response = await this.client.get('/', {
-            params: {
-              token: this.token,
-              api: 'historico_proprietario',
-              query: cleanPlaca,
-            },
-          });
-
-          const processingTime = Date.now() - startTime;
-          logger.info(`[FETCHBRASIL] Sucesso na consulta de proprietários (${processingTime}ms) para ${cleanPlaca}`);
-
+          const response = await this.client.get('/', { params });
           const rawData = response.data;
 
           if (isFetchBrasilNotFound(rawData, response.status)) {
-            const notFoundResult: FetchBrasilProprietarioResponse = {
-              success: true,
-              placa: cleanPlaca,
-              renavam: '',
-              consulta_em: new Date().toISOString(),
-              total: 0,
-              historico: [],
-              message: extractFetchBrasilMessage(rawData) || 'Nenhum histórico de proprietários encontrado para a placa informada.',
-              api_central: rawData?.api_central || {
-                api_utilizada: 'historico_proprietario',
-                parametro_utilizado: 'placa',
-                query_fornecida: cleanPlaca,
-                timestamp: new Date().toISOString(),
-              }
-            };
-            return notFoundResult;
+            logger.info(`[FETCHBRASIL] [${strategy.label}] Registro não encontrado para placa ${cleanPlaca}.`);
+            if (!notFoundResult) {
+              notFoundResult = {
+                success: true,
+                placa: cleanPlaca,
+                renavam: '',
+                consulta_em: new Date().toISOString(),
+                total: 0,
+                historico: [],
+                message: extractFetchBrasilMessage(rawData) || 'Nenhum histórico de proprietários encontrado para a placa informada.',
+                api_central: {
+                  ...(rawData?.api_central || {}),
+                  api_utilizada: 'historico_proprietario',
+                  parametro_utilizado: 'placa',
+                  query_fornecida: cleanPlaca,
+                  timestamp: new Date().toISOString(),
+                  custo_interno: strategy.custoInterno,
+                  ...(isFallback ? { fallback_utilizado: strategy.combaseem } : {}),
+                }
+              };
+            }
+            continue;
           }
 
-          // Se a API retornou erro ou falha explícita de resolução ("resolve_failed" ou success: false), aborta com manutenção
+          // Se a API retornou erro ou falha explícita de resolução ("resolve_failed" ou success: false), tenta contingência
           if (
-            rawData &&
-            (rawData.success === false ||
-             rawData.error === 'resolve_failed' ||
-             rawData.erro === 'resolve_failed' ||
-             (rawData.error && !isFetchBrasilNotFound(rawData, response.status)))
+            !rawData ||
+            typeof rawData !== 'object' ||
+            Buffer.isBuffer(rawData) ||
+            rawData.success === false ||
+            rawData.error === 'resolve_failed' ||
+            rawData.erro === 'resolve_failed' ||
+            rawData.erro ||
+            (rawData.error && rawData.error !== '0' && rawData.error !== false && !isFetchBrasilNotFound(rawData, response.status))
           ) {
-            logger.warn(`[FETCHBRASIL] Endpoint historico_proprietario retornou erro/resolve_failed: ${extractFetchBrasilMessage(rawData)}`);
-            throw new Error('Estamos em manutenção, tente mais tarde');
+            const warnMsg = extractFetchBrasilMessage(rawData) || 'Resposta inválida do provedor';
+            logger.warn(`[FETCHBRASIL] [${strategy.label}] Endpoint historico_proprietario retornou erro/resolve_failed: ${warnMsg}`);
+            lastError = new Error(warnMsg);
+            continue;
           }
 
+          const processingTime = Date.now() - startTime;
+          logger.info(`[FETCHBRASIL] [${strategy.label}] Sucesso na consulta de proprietários (${processingTime}ms) para ${cleanPlaca}`);
+
+          const cleanRawData = isFallback ? this.sanitizeGravameProprietarioData(rawData) : rawData;
           let historicoOrdenado: HistoricoProprietarioItem[] = [];
 
-          if (rawData && Array.isArray(rawData.historico)) {
+          if (cleanRawData && Array.isArray(cleanRawData.historico)) {
             // Clonar array para não mutar objeto bruto
-            historicoOrdenado = [...rawData.historico];
+            historicoOrdenado = [...cleanRawData.historico];
 
             // ORDENAÇÃO CRONOLÓGICA ASCENDENTE: DA MAIS ANTIGA PARA A MAIS RECENTE
             historicoOrdenado.sort((a, b) => {
@@ -727,29 +771,33 @@ export class FetchBrasilService {
             historicoOrdenado = historicoOrdenado.map((item, idx) => ({
               ...item,
               ordem: idx + 1,
+              ...(isFallback ? { evento: null } : {}),
             }));
           }
 
           // Enriquecimento inteligente de Razão Social para registros com CNPJ
           await enrichProprietariosWithCnpj({
-            proprietario_atual: rawData?.proprietario_atual,
+            proprietario_atual: cleanRawData?.proprietario_atual,
             historico: historicoOrdenado,
           });
 
           const result: FetchBrasilProprietarioResponse = {
-            success: rawData?.success !== false,
-            placa: rawData?.placa || cleanPlaca,
-            renavam: rawData?.renavam || '',
-            consulta_em: rawData?.consulta_em || new Date().toISOString(),
-            total: rawData?.total !== undefined ? rawData.total : historicoOrdenado.length,
-            proprietario_atual: rawData?.proprietario_atual || undefined,
+            success: cleanRawData?.success !== false,
+            placa: cleanRawData?.placa || cleanPlaca,
+            renavam: cleanRawData?.renavam || '',
+            consulta_em: cleanRawData?.consulta_em || new Date().toISOString(),
+            total: cleanRawData?.total !== undefined ? cleanRawData.total : historicoOrdenado.length,
+            proprietario_atual: cleanRawData?.proprietario_atual || undefined,
             historico: historicoOrdenado,
-            message: rawData?.message || null,
-            api_central: rawData?.api_central || {
+            message: cleanRawData?.message || null,
+            api_central: {
+              ...(cleanRawData?.api_central || {}),
               api_utilizada: 'historico_proprietario',
               parametro_utilizado: 'placa',
               query_fornecida: cleanPlaca,
-              timestamp: new Date().toISOString(),
+              timestamp: cleanRawData?.api_central?.timestamp || new Date().toISOString(),
+              custo_interno: strategy.custoInterno,
+              ...(isFallback ? { fallback_utilizado: strategy.combaseem } : {}),
             }
           };
 
@@ -766,34 +814,43 @@ export class FetchBrasilService {
 
           if (isFetchBrasilNotFound(respData, status)) {
             const attemptTime = Date.now() - startTime;
-            logger.info(`[FETCHBRASIL] Registro não encontrado (404/Not Found) para placa ${cleanPlaca} em ${attemptTime}ms: ${extractFetchBrasilMessage(respData)}`);
-            const notFoundResult: FetchBrasilProprietarioResponse = {
-              success: true,
-              placa: cleanPlaca,
-              renavam: '',
-              consulta_em: new Date().toISOString(),
-              total: 0,
-              historico: [],
-              message: extractFetchBrasilMessage(respData) || 'Nenhum histórico de proprietários encontrado para a placa informada.',
-              api_central: respData?.api_central || {
-                api_utilizada: 'historico_proprietario',
-                parametro_utilizado: 'placa',
-                query_fornecida: cleanPlaca,
-                timestamp: new Date().toISOString(),
-              }
-            };
-            return notFoundResult;
+            logger.info(`[FETCHBRASIL] [${strategy.label}] Registro não encontrado (404/Not Found) para placa ${cleanPlaca} em ${attemptTime}ms: ${extractFetchBrasilMessage(respData)}`);
+            if (!notFoundResult) {
+              notFoundResult = {
+                success: true,
+                placa: cleanPlaca,
+                renavam: '',
+                consulta_em: new Date().toISOString(),
+                total: 0,
+                historico: [],
+                message: extractFetchBrasilMessage(respData) || 'Nenhum histórico de proprietários encontrado para a placa informada.',
+                api_central: {
+                  ...(respData?.api_central || {}),
+                  api_utilizada: 'historico_proprietario',
+                  parametro_utilizado: 'placa',
+                  query_fornecida: cleanPlaca,
+                  timestamp: new Date().toISOString(),
+                  custo_interno: strategy.custoInterno,
+                  ...(strategy.combaseem ? { fallback_utilizado: strategy.combaseem } : {}),
+                }
+              };
+            }
+            continue;
           }
 
           lastError = error;
           const attemptTime = Date.now() - startTime;
           const errorMsg = extractFetchBrasilMessage(respData) || error.message;
-          logger.warn(`[FETCHBRASIL] Falha na tentativa ${attempt}/${maxAttempts} após ${attemptTime}ms para placa ${cleanPlaca}: ${errorMsg}`);
+          logger.warn(`[FETCHBRASIL] [${strategy.label}] Falha após ${attemptTime}ms para placa ${cleanPlaca}: ${errorMsg}`);
 
-          if (status && [400, 401, 403, 404].includes(status)) {
+          if (status && [400, 401, 403].includes(status)) {
             break;
           }
         }
+      }
+
+      if (notFoundResult) {
+        return notFoundResult;
       }
 
       const totalProcessingTime = Date.now() - startTime;
@@ -899,11 +956,16 @@ export class FetchBrasilService {
         const isContingency = i > 0;
         logger.info(`[FETCHBRASIL] ${isContingency ? 'CONTINGÊNCIA' : 'PRIMÁRIO'}: Tentando endpoint '${endpoint}' para produto ${product.code}...`);
 
+        const isGravameFallback = endpoint === 'historico_proprietario:gravame';
+        const apiEndpointName = isGravameFallback ? 'historico_proprietario' : endpoint;
         const queryParams: any = {
           token: this.token,
-          api: endpoint,
+          api: apiEndpointName,
           query: cleanQuery
         };
+        if (isGravameFallback) {
+          queryParams.combaseem = 'gravame';
+        }
         if (extraParams?.tipo) {
           queryParams.tipo = extraParams.tipo;
         }
@@ -917,7 +979,19 @@ export class FetchBrasilService {
               cleanQuery,
               async () => {
                 const resp = await this.client.get('/', { params: queryParams });
-                return resp.data;
+                const respPayload = resp.data;
+                if (
+                  !respPayload ||
+                  typeof respPayload !== 'object' ||
+                  Buffer.isBuffer(respPayload) ||
+                  respPayload.success === false ||
+                  respPayload.erro ||
+                  (respPayload.error && respPayload.error !== '0' && respPayload.error !== false && !isFetchBrasilNotFound(respPayload, resp.status))
+                ) {
+                  const errMsg = extractFetchBrasilMessage(respPayload) || 'Falha no endpoint historico_proprietario';
+                  throw new Error(errMsg);
+                }
+                return respPayload;
               },
               { custoExterno: 0.17, produtoOrigem: product.code }
             );
@@ -1157,8 +1231,23 @@ export class FetchBrasilService {
         }
       }
 
-      // Enriquecimento inteligente para E2 (Histórico de Proprietários) para garantir Razão Social em todos os CNPJs
+      // Higienização do fallback gravame, ordenação cronológica e enriquecimento CNPJ para E2 (Histórico de Proprietários)
       if (product.code === 'E2' && rawData && !rawData.isNotFound) {
+        if (successfulEndpoint === 'historico_proprietario:gravame') {
+          rawData = this.sanitizeGravameProprietarioData(rawData);
+        }
+        if (Array.isArray(rawData.historico)) {
+          rawData = {
+            ...rawData,
+            historico: [...rawData.historico]
+              .sort((a: any, b: any) => this.parseDataHora(a.data, a.hora) - this.parseDataHora(b.data, b.hora))
+              .map((item: any, idx: number) => ({
+                ...item,
+                ordem: idx + 1,
+                ...(successfulEndpoint === 'historico_proprietario:gravame' ? { evento: null } : {}),
+              })),
+          };
+        }
         await enrichProprietariosWithCnpj(rawData);
       }
 

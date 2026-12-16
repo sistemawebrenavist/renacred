@@ -239,6 +239,8 @@ export const executarConsultaWeb = async (req: any, res: Response) => {
         custoInternoCalculado = 0;
       } else if (providerUsed === 'placa_serpro') {
         custoInternoCalculado = 0.07;
+      } else if (providerUsed === 'historico_proprietario:gravame') {
+        custoInternoCalculado = 0.15;
       } else {
         custoInternoCalculado = product.defaultCost;
       }
@@ -620,6 +622,8 @@ export const executarConsultaApiV1 = async (req: any, res: Response) => {
         custoInternoCalculado = 0;
       } else if (providerUsed === 'placa_serpro') {
         custoInternoCalculado = 0.07;
+      } else if (providerUsed === 'historico_proprietario:gravame') {
+        custoInternoCalculado = 0.15;
       } else {
         custoInternoCalculado = product.defaultCost;
       }
