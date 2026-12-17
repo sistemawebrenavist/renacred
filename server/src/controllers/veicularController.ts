@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/database';
-import { fetchbrasilService } from '../services/fetchbrasil.service';
+import { fetchbrasilService, criarErroFonteIndisponivel } from '../services/fetchbrasil.service';
 import { syncVeicularToInfosinistros } from '../services/syncToInfosinistrosService';
 import { billingService, BillingCheckResult } from '../services/billing.service';
 import { logger } from '../utils/logger';
@@ -79,13 +79,16 @@ export const consultarVeicularWeb = async (req: any, res: Response) => {
   try {
     // 2. Chamar o serviço com ordenação cronológica ascendente da mais antiga para a mais recente
     const result = await fetchbrasilService.consultarHistoricoProprietario(cleanPlaca);
-    if (!result || result.success === false || (result as any).error) {
-      throw new Error('Estamos em manutenção, tente mais tarde');
+    if (!result || result.success === false || result.api_central?.success === false || (result as any).error) {
+      throw criarErroFonteIndisponivel();
     }
     const processingTimeMs = Date.now() - startTime;
 
     const totalRegistros = result.total !== undefined ? result.total : (result.historico ? result.historico.length : 0);
     const hasData = totalRegistros > 0 && Array.isArray(result.historico) && result.historico.length > 0;
+    if (!hasData) {
+      throw criarErroFonteIndisponivel();
+    }
     const isMasterAdmin = isSuperAdmin ||
                           company?.cnpjCpf === '00000000000191' ||
                           company?.razaoSocial?.toLowerCase().includes('renacred') ||
@@ -160,17 +163,20 @@ export const consultarVeicularWeb = async (req: any, res: Response) => {
     });
 
     const isProviderBlocked = error.message && error.message.includes('403');
-    const userMessage = isProviderBlocked
-      ? (isSuperAdmin
-          ? 'O provedor de dados veiculares bloqueou o acesso deste servidor (HTTP 403 Cloudflare). Verifique o IP 209.50.245.165.'
-          : 'Serviço de consulta veicular temporariamente indisponível no momento. Tente novamente em alguns instantes.')
-      : (isSuperAdmin
-          ? (error.message || 'Erro ao processar consulta de histórico veicular.')
-          : 'Erro ao processar consulta de histórico veicular. Tente novamente em alguns instantes.');
+    const isProviderUnavailable = Boolean(error?.isProviderUnavailable) || error?.statusCode === 503;
+    const userMessage = isProviderUnavailable
+      ? error.message
+      : isProviderBlocked
+        ? (isSuperAdmin
+            ? 'O provedor de dados veiculares bloqueou o acesso deste servidor (HTTP 403 Cloudflare). Verifique o IP 209.50.245.165.'
+            : 'Serviço de consulta veicular temporariamente indisponível no momento. Tente novamente em alguns instantes.')
+        : (isSuperAdmin
+            ? (error.message || 'Erro ao processar consulta de histórico veicular.')
+            : 'Erro ao processar consulta de histórico veicular. Tente novamente em alguns instantes.');
 
-    return res.status(500).json({
+    return res.status(isProviderUnavailable ? 503 : 500).json({
       success: false,
-      code: isProviderBlocked ? 'PROVIDER_BLOCKED_403' : 'QUERY_ERROR',
+      code: isProviderUnavailable ? 'PROVIDER_UNAVAILABLE' : (isProviderBlocked ? 'PROVIDER_BLOCKED_403' : 'QUERY_ERROR'),
       message: userMessage,
     });
   }
@@ -253,12 +259,15 @@ export const consultarVeicularApiV1 = async (req: any, res: Response) => {
   try {
     // 2. Chamar o serviço com ordenação cronológica ascendente da mais antiga para a mais recente
     const result = await fetchbrasilService.consultarHistoricoProprietario(cleanPlaca);
-    if (!result || result.success === false || (result as any).error) {
-      throw new Error('Estamos em manutenção, tente mais tarde');
+    if (!result || result.success === false || result.api_central?.success === false || (result as any).error) {
+      throw criarErroFonteIndisponivel();
     }
     const responseTimeMs = Date.now() - startTime;
     const totalRegistros = result.total !== undefined ? result.total : (result.historico ? result.historico.length : 0);
     const hasData = totalRegistros > 0 && Array.isArray(result.historico) && result.historico.length > 0;
+    if (!hasData) {
+      throw criarErroFonteIndisponivel();
+    }
 
     // 3. Regra Comercial Oficial Renacred: Consultas com retorno válido das bases oficiais são tarifadas,
     // inclusive certidões com "nada consta", 0 registros ou veículo não encontrado (houve busca e processamento).
@@ -339,22 +348,48 @@ export const consultarVeicularApiV1 = async (req: any, res: Response) => {
     const responseTimeMs = Date.now() - startTime;
     logger.error(`[API V1 E2] Erro na requisição para placa ${cleanPlaca}: ${error.message}`);
 
+    try {
+      await prisma.query.create({
+        data: {
+          companyId: company.id,
+          identifier: cleanPlaca,
+          source: QuerySource.API,
+          status: QueryStatus.ERROR,
+          cost: 0,
+          totalDeclaracoes: 0,
+          processingTimeMs: responseTimeMs,
+          requestData: {
+            product: 'E2',
+            placa: cleanPlaca,
+            apiKeyId: apiKey?.id,
+          },
+          errorData: { message: error.message },
+        }
+      });
+    } catch (qErr: any) {
+      logger.error(`[API V1 E2] Falha ao gravar Query de erro: ${qErr.message}`);
+    }
+
+    const statusCode = Boolean(error?.isProviderUnavailable) || error?.statusCode === 503 ? 503 : 500;
+
     await prisma.apiLog.create({
       data: {
         apiKeyId: apiKey.id,
         companyId: company.id,
         endpoint: req.originalUrl || '/v1/veicular/proprietarios',
         method: req.method,
-        statusCode: 500,
+        statusCode,
         responseTimeMs,
         ipAddress: clientIp,
       }
     });
 
-    return res.status(500).json({
+    return res.status(statusCode).json({
       success: false,
-      code: 'QUERY_ERROR',
-      message: 'Não foi possível processar a consulta de histórico veicular no momento. Tente novamente em instantes.',
+      code: statusCode === 503 ? 'PROVIDER_UNAVAILABLE' : 'QUERY_ERROR',
+      message: statusCode === 503 && error?.message
+        ? error.message
+        : 'Não foi possível processar a consulta de histórico veicular no momento. Tente novamente em instantes.',
     });
   }
 };

@@ -108,21 +108,90 @@ interface VeicularCacheEntry {
 }
 
 /**
- * Extrai de forma resiliente a mensagem textual de retorno da FetchBrasil (seja message, mensagem, error ou erro)
+ * Identifica falha interna explícita sinalizada pela FetchBrasil no novo padrão `api_central.success === false`.
+ * Conforme informativo oficial da FetchBrasil:
+ * - `api_central.success: true`  -> consulta concluída com sucesso
+ * - `api_central.success: false` -> ocorreu uma falha interna durante a consulta (fonte fora do ar / erro)
+ */
+export function isFetchBrasilApiCentralFailure(data: any): boolean {
+  if (!data || typeof data !== 'object' || Buffer.isBuffer(data)) return false;
+  return data.api_central?.success === false;
+}
+
+/**
+ * Cria erro padronizado de indisponibilidade de fonte (HTTP 503, custo R$ 0,00, whitelabel).
+ */
+export function criarErroFonteIndisponivel(mensagem?: string): Error {
+  const err: any = new Error(
+    mensagem ||
+      'A fonte de dados encontra-se temporariamente fora do ar. Nenhuma cobrança foi efetuada; por favor, tente novamente mais tarde.'
+  );
+  err.isProviderUnavailable = true;
+  err.statusCode = 503;
+  return err;
+}
+
+/**
+ * Verifica se o payload de E2 (Histórico de Proprietários) realmente possui ao menos 1 proprietário válido,
+ * suportando tanto `historico_proprietario` / `gravame` quanto `renavam_historico_atpve`.
+ */
+export function hasValidProprietariosData(data: any, endpoint?: string): boolean {
+  if (!data || typeof data !== 'object' || Buffer.isBuffer(data)) return false;
+  if (isFetchBrasilApiCentralFailure(data) || data.success === false) return false;
+
+  if (endpoint === 'renavam_historico_atpve' || Array.isArray(data.ocorrencias)) {
+    const ocorrenciasRaw = Array.isArray(data.ocorrencias) ? data.ocorrencias : [];
+    const validas = ocorrenciasRaw.filter(
+      (o: any) => !String(o?.desc_intencao_venda || '').toLowerCase().includes('cancelad')
+    );
+    if (validas.length > 0) return true;
+  }
+
+  if (Array.isArray(data.historico) && data.historico.length > 0) {
+    return true;
+  }
+
+  if (
+    data.proprietario_atual &&
+    typeof data.proprietario_atual === 'object' &&
+    (data.proprietario_atual.documento || data.proprietario_atual.nome)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Extrai de forma resiliente a mensagem textual de retorno da FetchBrasil (seja message, mensagem, error, erro ou api_central)
  */
 export function extractFetchBrasilMessage(data: any): string | null {
   if (!data) return null;
   if (typeof data === 'string') return data;
   if (typeof data !== 'object') return null;
-  return data.mensagem || data.message || data.error || data.erro || null;
+  return (
+    data.mensagem ||
+    data.message ||
+    data.api_central?.message ||
+    data.api_central?.mensagem ||
+    data.error ||
+    data.erro ||
+    data.api_central?.error ||
+    null
+  );
 }
 
 /**
  * Identifica se uma resposta ou erro da FetchBrasil representa "Registro não encontrado" legítimo.
- * NUNCA trata erros de scraping, resolução ("resolve_failed"), instabilidade ou API fora do ar como "não encontrado".
+ * NUNCA trata erros de scraping, resolução ("resolve_failed"), `api_central.success === false`, instabilidade ou API fora do ar como "não encontrado".
  */
 export function isFetchBrasilNotFound(data: any, status?: number): boolean {
   if (!data || typeof data !== 'object' || Buffer.isBuffer(data)) return false;
+
+  // 0. Padrão oficial FetchBrasil: `api_central.success === false` indica falha interna, NUNCA "nada consta"
+  if (isFetchBrasilApiCentralFailure(data)) {
+    return false;
+  }
 
   // 1. Falha explícita de resolução no DETRAN/órgão ou API fora do ar NUNCA é "Registro não encontrado"
   if (
@@ -283,7 +352,10 @@ export class FetchBrasilService {
           const data = response.data;
           let result: FetchBrasilImobiliarioResponse;
 
-          if (isFetchBrasilNotFound(data, response.status)) {
+          if (isFetchBrasilApiCentralFailure(data)) {
+            const errMsg = extractFetchBrasilMessage(data) || 'Falha interna na consulta oficial';
+            throw criarErroFonteIndisponivel(errMsg);
+          } else if (isFetchBrasilNotFound(data, response.status)) {
             result = {
               periodo: data?.periodo || '',
               total_declaracoes: 0,
@@ -297,7 +369,7 @@ export class FetchBrasilService {
               }
             };
             return result;
-          } else if (data && data.success !== false && !data.error && Array.isArray(data.declaracoes)) {
+          } else if (data && data.success !== false && !isFetchBrasilApiCentralFailure(data) && !data.error && Array.isArray(data.declaracoes)) {
             result = {
               periodo: data.periodo || '',
               total_declaracoes: data.total_declaracoes !== undefined ? data.total_declaracoes : data.declaracoes.length,
@@ -776,7 +848,6 @@ export class FetchBrasilService {
         { label: 'FALLBACK_ATPVE', api: 'renavam_historico_atpve', custoInterno: 0.15 },
       ];
       let lastError: any = null;
-      let notFoundResult: FetchBrasilProprietarioResponse | null = null;
 
       for (const strategy of strategies) {
         try {
@@ -799,36 +870,12 @@ export class FetchBrasilService {
           const response = await this.client.get('/', { params });
           const rawData = response.data;
 
-          if (isFetchBrasilNotFound(rawData, response.status)) {
-            logger.info(`[FETCHBRASIL] [${strategy.label}] Registro não encontrado para placa ${cleanPlaca}.`);
-            if (!notFoundResult) {
-              notFoundResult = {
-                success: true,
-                placa: cleanPlaca,
-                renavam: '',
-                consulta_em: new Date().toISOString(),
-                total: 0,
-                historico: [],
-                message: extractFetchBrasilMessage(rawData) || 'Nenhum histórico de proprietários encontrado para a placa informada.',
-                api_central: {
-                  ...(rawData?.api_central || {}),
-                  api_utilizada: 'historico_proprietario',
-                  parametro_utilizado: 'placa',
-                  query_fornecida: cleanPlaca,
-                  timestamp: new Date().toISOString(),
-                  custo_interno: strategy.custoInterno,
-                  ...(isGravameFallback ? { fallback_utilizado: 'gravame' } : isAtpveFallback ? { fallback_utilizado: 'renavam_historico_atpve' } : {}),
-                }
-              };
-            }
-            continue;
-          }
-
-          // Se a API retornou erro ou falha explícita de resolução ("resolve_failed" ou success: false), tenta contingência
+          // 1. Falha explícita no padrão api_central.success === false ou erro de provedor -> tenta contingência
           if (
             !rawData ||
             typeof rawData !== 'object' ||
             Buffer.isBuffer(rawData) ||
+            isFetchBrasilApiCentralFailure(rawData) ||
             rawData.success === false ||
             rawData.error === 'resolve_failed' ||
             rawData.erro === 'resolve_failed' ||
@@ -836,8 +883,15 @@ export class FetchBrasilService {
             (rawData.error && rawData.error !== '0' && rawData.error !== false && !isFetchBrasilNotFound(rawData, response.status))
           ) {
             const warnMsg = extractFetchBrasilMessage(rawData) || 'Resposta inválida do provedor';
-            logger.warn(`[FETCHBRASIL] [${strategy.label}] Endpoint ${strategy.api} retornou erro/resolve_failed: ${warnMsg}`);
+            logger.warn(`[FETCHBRASIL] [${strategy.label}] Endpoint ${strategy.api} retornou erro/api_central.success=false: ${warnMsg}`);
             lastError = new Error(warnMsg);
+            continue;
+          }
+
+          // 2. Se retornou not_found ou 0 proprietários -> tenta a próxima contingência (NUNCA tarifar E2 vazio)
+          if (isFetchBrasilNotFound(rawData, response.status) || !hasValidProprietariosData(rawData, strategy.api)) {
+            logger.warn(`[FETCHBRASIL] [${strategy.label}] Nenhum proprietário retornado para placa ${cleanPlaca}. Tentando próxima contingência...`);
+            lastError = new Error(extractFetchBrasilMessage(rawData) || 'Nenhum proprietário localizado nesta fonte');
             continue;
           }
 
@@ -868,6 +922,12 @@ export class FetchBrasilService {
               ordem: idx + 1,
               ...(isFallback ? { evento: null } : {}),
             }));
+          }
+
+          if (historicoOrdenado.length === 0 && !cleanRawData?.proprietario_atual) {
+            logger.warn(`[FETCHBRASIL] [${strategy.label}] Após adaptação, 0 proprietários encontrados para placa ${cleanPlaca}. Tentando contingência...`);
+            lastError = new Error('Nenhum proprietário localizado nesta fonte');
+            continue;
           }
 
           // Enriquecimento de proprietários (ATPV-e: base interna + máscara CPF 3 dígitos + '***' | demais: CNPJ)
@@ -916,27 +976,8 @@ export class FetchBrasilService {
 
           if (isFetchBrasilNotFound(respData, status)) {
             const attemptTime = Date.now() - startTime;
-            logger.info(`[FETCHBRASIL] [${strategy.label}] Registro não encontrado (404/Not Found) para placa ${cleanPlaca} em ${attemptTime}ms: ${extractFetchBrasilMessage(respData)}`);
-            if (!notFoundResult) {
-              notFoundResult = {
-                success: true,
-                placa: cleanPlaca,
-                renavam: '',
-                consulta_em: new Date().toISOString(),
-                total: 0,
-                historico: [],
-                message: extractFetchBrasilMessage(respData) || 'Nenhum histórico de proprietários encontrado para a placa informada.',
-                api_central: {
-                  ...(respData?.api_central || {}),
-                  api_utilizada: 'historico_proprietario',
-                  parametro_utilizado: 'placa',
-                  query_fornecida: cleanPlaca,
-                  timestamp: new Date().toISOString(),
-                  custo_interno: strategy.custoInterno,
-                  ...(strategy.combaseem ? { fallback_utilizado: strategy.combaseem } : {}),
-                }
-              };
-            }
+            logger.warn(`[FETCHBRASIL] [${strategy.label}] Registro não encontrado (404/Not Found) para placa ${cleanPlaca} em ${attemptTime}ms: ${extractFetchBrasilMessage(respData)}. Tentando próxima contingência...`);
+            lastError = error;
             continue;
           }
 
@@ -951,14 +992,10 @@ export class FetchBrasilService {
         }
       }
 
-      if (notFoundResult) {
-        return notFoundResult;
-      }
-
       const totalProcessingTime = Date.now() - startTime;
-      const finalMsg = extractFetchBrasilMessage(lastError?.response?.data) || lastError?.message || 'Estamos em manutenção, tente mais tarde';
-      logger.error(`[FETCHBRASIL] Erro na consulta após ${totalProcessingTime}ms para placa ${cleanPlaca}: ${finalMsg}`);
-      throw new Error('Estamos em manutenção, tente mais tarde');
+      const finalMsg = extractFetchBrasilMessage(lastError?.response?.data) || lastError?.message || 'Nenhuma fonte retornou proprietários';
+      logger.error(`[FETCHBRASIL] E2 indisponível após ${totalProcessingTime}ms para placa ${cleanPlaca} (todas as APIs sem proprietários/falharam): ${finalMsg}`);
+      throw criarErroFonteIndisponivel();
     })();
 
     this.veicularInFlight.set(cleanPlaca, fetchPromise);
@@ -1086,9 +1123,11 @@ export class FetchBrasilService {
                   !respPayload ||
                   typeof respPayload !== 'object' ||
                   Buffer.isBuffer(respPayload) ||
+                  isFetchBrasilApiCentralFailure(respPayload) ||
                   respPayload.success === false ||
                   respPayload.erro ||
-                  (respPayload.error && respPayload.error !== '0' && respPayload.error !== false && !isFetchBrasilNotFound(respPayload, resp.status))
+                  (respPayload.error && respPayload.error !== '0' && respPayload.error !== false && !isFetchBrasilNotFound(respPayload, resp.status)) ||
+                  (product.code === 'E2' && !hasValidProprietariosData(respPayload, 'historico_proprietario'))
                 ) {
                   const errMsg = extractFetchBrasilMessage(respPayload) || 'Falha no endpoint historico_proprietario';
                   throw new Error(errMsg);
@@ -1116,10 +1155,22 @@ export class FetchBrasilService {
             responseStatus = response.status;
           }
 
+          // 1. Padrão oficial FetchBrasil: `api_central.success === false` indica falha interna (fora do ar)
+          if (isFetchBrasilApiCentralFailure(data)) {
+            const warnMsg = extractFetchBrasilMessage(data) || 'Falha interna retornada pela fonte oficial (api_central.success=false)';
+            logger.warn(`[FETCHBRASIL] Endpoint '${endpoint}' retornou api_central.success=false para ${product.code}: ${warnMsg}`);
+            lastError = new Error(warnMsg);
+            continue;
+          }
+
           if (isFetchBrasilNotFound(data, responseStatus)) {
             logger.info(`[FETCHBRASIL] Endpoint '${endpoint}' retornou 'Registro não encontrado' (${responseStatus}) para ${product.code}`);
-            notFoundData = data;
-            notFoundEndpoint = endpoint;
+            if (product.code !== 'E2') {
+              notFoundData = data;
+              notFoundEndpoint = endpoint;
+            } else {
+              lastError = new Error(extractFetchBrasilMessage(data) || 'Nenhum proprietário localizado');
+            }
             continue;
           }
 
@@ -1127,9 +1178,17 @@ export class FetchBrasilService {
           const isSuccess = data &&
             typeof data === 'object' &&
             !Buffer.isBuffer(data) &&
+            !isFetchBrasilApiCentralFailure(data) &&
             data.success !== false &&
             !data.erro &&
             (!data.error || data.error === '0' || data.error === false);
+
+          // Regra estrita E2: só considera sucesso se realmente encontrou ao menos 1 proprietário
+          if (isSuccess && product.code === 'E2' && !hasValidProprietariosData(data, endpoint)) {
+            logger.warn(`[FETCHBRASIL] Endpoint '${endpoint}' retornou 0 proprietários para E2 (${cleanQuery}). Tentando próxima contingência...`);
+            lastError = new Error('Nenhum proprietário localizado nesta fonte');
+            continue;
+          }
 
           if (isSuccess) {
             rawData = data;
@@ -1147,18 +1206,22 @@ export class FetchBrasilService {
 
           if (isFetchBrasilNotFound(respData, status)) {
             logger.info(`[FETCHBRASIL] Endpoint '${endpoint}' respondeu 404 / Registro não encontrado para ${product.code} (${cleanQuery}): ${extractFetchBrasilMessage(respData)}`);
-            notFoundData = respData || {
-              success: false,
-              error: 'Registro não encontrado',
-              message: `Nenhum registro encontrado para o parâmetro informado no produto ${product.code}.`,
-              api_central: {
-                api_utilizada: endpoint,
-                parametro_utilizado: 'query',
-                query_fornecida: cleanQuery,
-                timestamp: new Date().toISOString()
-              }
-            };
-            notFoundEndpoint = endpoint;
+            if (product.code !== 'E2') {
+              notFoundData = respData || {
+                success: false,
+                error: 'Registro não encontrado',
+                message: `Nenhum registro encontrado para o parâmetro informado no produto ${product.code}.`,
+                api_central: {
+                  api_utilizada: endpoint,
+                  parametro_utilizado: 'query',
+                  query_fornecida: cleanQuery,
+                  timestamp: new Date().toISOString()
+                }
+              };
+              notFoundEndpoint = endpoint;
+            } else {
+              lastError = err;
+            }
             continue;
           }
 
@@ -1183,10 +1246,12 @@ export class FetchBrasilService {
               const isRetrySuccess = retryData &&
                 typeof retryData === 'object' &&
                 !Buffer.isBuffer(retryData) &&
+                !isFetchBrasilApiCentralFailure(retryData) &&
                 retryData.success !== false &&
                 !retryData.erro &&
                 (!retryData.error || retryData.error === '0' || retryData.error === false) &&
-                !isFetchBrasilNotFound(retryData, retryResponse.status);
+                !isFetchBrasilNotFound(retryData, retryResponse.status) &&
+                (product.code !== 'E2' || hasValidProprietariosData(retryData, endpoint));
 
               if (isRetrySuccess) {
                 rawData = retryData;
@@ -1207,6 +1272,12 @@ export class FetchBrasilService {
         }
       }
 
+      // Regra estrita E2: se nenhuma API retornou proprietários, retornar fonte fora do ar (503, custo zero)
+      if (product.code === 'E2' && !rawData) {
+        logger.error(`[FETCHBRASIL] E2 sem proprietários em todas as APIs para ${cleanQuery}. Retornando indisponibilidade (503).`);
+        throw criarErroFonteIndisponivel();
+      }
+
       // Se nenhum endpoint retornou dados positivos, mas houve "Registro não encontrado" legítimo de fonte oficial:
       if (!rawData && notFoundData) {
         rawData = {
@@ -1221,11 +1292,11 @@ export class FetchBrasilService {
       }
 
       if (!rawData && !notFoundData) {
-        throw new Error('Estamos em manutenção, tente mais tarde');
+        throw criarErroFonteIndisponivel();
       }
 
       if (!rawData && lastError) {
-        throw new Error('Estamos em manutenção, tente mais tarde');
+        throw criarErroFonteIndisponivel();
       }
 
       // Enriquecimento inteligente para E10 (Comunicação de Venda)
@@ -1431,12 +1502,16 @@ export class FetchBrasilService {
       });
       const data = response.data;
 
-      if (this.isPlacaDfRespostaVazia(data)) {
+      if (isFetchBrasilApiCentralFailure(data)) {
+        logger.warn(`[E19] placa_df retornou api_central.success=false para ${cleanPlaca}: ${extractFetchBrasilMessage(data)}`);
+        placaDfVazia = true;
+      } else if (this.isPlacaDfRespostaVazia(data)) {
         logger.info(`[E19] placa_df respondeu com 'Resposta vazia' / DETRAN-DF sem conteúdo para ${cleanPlaca}`);
         placaDfVazia = true;
       } else if (
         data &&
         typeof data === 'object' &&
+        !isFetchBrasilApiCentralFailure(data) &&
         data.success !== false &&
         !data.erro &&
         (!data.error || data.error === '0' || data.error === false)
@@ -1501,7 +1576,11 @@ export class FetchBrasilService {
           });
           const serproData = serproResp.data;
 
-          if (this.isSerproVeiculoNaoEncontrado(serproData)) {
+          if (isFetchBrasilApiCentralFailure(serproData)) {
+            const errSerproMsg = extractFetchBrasilMessage(serproData) || 'Falha interna no SERPRO (api_central.success=false)';
+            logger.warn(`[E19] placa_serpro retornou api_central.success=false para ${cleanPlaca}: ${errSerproMsg}`);
+            throw criarErroFonteIndisponivel();
+          } else if (this.isSerproVeiculoNaoEncontrado(serproData)) {
             logger.info(`[E19] placa_serpro confirmou: veículo ${cleanPlaca} NÃO encontrado no SERPRO.`);
             rawData = {
               success: false,

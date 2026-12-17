@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { prisma } from '../config/database';
-import { fetchbrasilService } from '../services/fetchbrasil.service';
+import { fetchbrasilService, criarErroFonteIndisponivel } from '../services/fetchbrasil.service';
 import { syncVeicularToInfosinistros } from '../services/syncToInfosinistrosService';
 import { billingService, BillingCheckResult } from '../services/billing.service';
 import { findServerProduct, ServerProductConfig } from '../config/productsCatalog';
@@ -246,20 +246,26 @@ export const executarConsultaWeb = async (req: any, res: Response) => {
       }
     }
 
-    // Se o provedor upstream retornou falha, success: false ou erro explícito sem ser registro não encontrado
+    // Se o provedor upstream retornou falha, api_central.success: false, success: false ou erro explícito sem ser registro não encontrado
     if (
       result.raw &&
-      !result.raw.isNotFound &&
-      (result.raw.success === false ||
-       result.raw.error === 'resolve_failed' ||
-       result.raw.erro === 'resolve_failed' ||
-       result.raw.error)
+      (result.raw.api_central?.success === false ||
+        (!result.raw.isNotFound &&
+          (result.raw.success === false ||
+           result.raw.error === 'resolve_failed' ||
+           result.raw.erro === 'resolve_failed' ||
+           result.raw.error)))
     ) {
-      throw new Error('Estamos em manutenção, tente mais tarde');
+      throw criarErroFonteIndisponivel();
     }
 
     const processingTimeMs = Date.now() - startTime;
     const totalRegistros = result.normalized.totalRegistros;
+
+    // Regra estrita E2: se nenhum proprietário foi localizado em todas as fontes, considerar fora do ar (503, custo zero)
+    if (product.code === 'E2' && totalRegistros === 0) {
+      throw criarErroFonteIndisponivel();
+    }
     const isNotFound = !!result.raw?.isNotFound;
     const providerUsedFinal = (result as any).providerUsed || product.apiPrimary;
 
@@ -629,20 +635,26 @@ export const executarConsultaApiV1 = async (req: any, res: Response) => {
       }
     }
 
-    // Se o provedor upstream retornou falha, success: false ou erro explícito sem ser registro não encontrado
+    // Se o provedor upstream retornou falha, api_central.success: false, success: false ou erro explícito sem ser registro não encontrado
     if (
       result.raw &&
-      !result.raw.isNotFound &&
-      (result.raw.success === false ||
-       result.raw.error === 'resolve_failed' ||
-       result.raw.erro === 'resolve_failed' ||
-       result.raw.error)
+      (result.raw.api_central?.success === false ||
+        (!result.raw.isNotFound &&
+          (result.raw.success === false ||
+           result.raw.error === 'resolve_failed' ||
+           result.raw.erro === 'resolve_failed' ||
+           result.raw.error)))
     ) {
-      throw new Error('Estamos em manutenção, tente mais tarde');
+      throw criarErroFonteIndisponivel();
     }
 
     const processingTimeMs = Date.now() - startTime;
     const totalRegistros = result.normalized.totalRegistros;
+
+    // Regra estrita E2: se nenhum proprietário foi localizado em todas as fontes, considerar fora do ar (503, custo zero)
+    if (product.code === 'E2' && totalRegistros === 0) {
+      throw criarErroFonteIndisponivel();
+    }
     const isNotFound = !!result.raw?.isNotFound;
     const providerUsedFinal = (result as any).providerUsed || product.apiPrimary;
 
@@ -857,7 +869,7 @@ export const executarConsultaApiV1 = async (req: any, res: Response) => {
             apiKeyId: apiKey?.id,
             endpoint: `/v1/${product.code.toLowerCase()}`,
             method: req.method,
-            statusCode: 500,
+            statusCode: 503,
             responseTimeMs: processingTimeMs,
             creditsUsed: 0,
             ipAddress: networkInfo.ip

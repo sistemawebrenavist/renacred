@@ -260,9 +260,18 @@ class SharedFetchBrasilCacheService {
         }
 
         const freshData = await fetcher();
-        await this.redisSetEx(cacheKey, ttlSec, JSON.stringify(freshData));
-        localMemoryCache.set(cacheKey, { value: JSON.stringify(freshData), expiresAt: Date.now() + ttlSec * 1000 });
-        logger.info(`[SHARED CACHE STORE] [${tag}] Payload bruto salvo no Redis para ${veiculoNorm} (TTL=${ttlSec}s, custo origem=R$ ${custoExterno.toFixed(2)})`);
+        const isFailedPayload =
+          !freshData ||
+          typeof freshData !== 'object' ||
+          (freshData as any).api_central?.success === false ||
+          (freshData as any).success === false;
+        if (!isFailedPayload) {
+          await this.redisSetEx(cacheKey, ttlSec, JSON.stringify(freshData));
+          localMemoryCache.set(cacheKey, { value: JSON.stringify(freshData), expiresAt: Date.now() + ttlSec * 1000 });
+          logger.info(`[SHARED CACHE STORE] [${tag}] Payload bruto salvo no Redis para ${veiculoNorm} (TTL=${ttlSec}s, custo origem=R$ ${custoExterno.toFixed(2)})`);
+        } else {
+          logger.warn(`[SHARED CACHE SKIP] [${tag}] Payload com falha (success=false) NÃO salvo no Redis para ${veiculoNorm}`);
+        }
         return {
           data: freshData,
           origemFonte: 'FONTE_EXTERNA',
@@ -300,7 +309,14 @@ class SharedFetchBrasilCacheService {
     localInFlight.set(cacheKey, fetchPromise);
     try {
       const freshData = await fetchPromise;
-      localMemoryCache.set(cacheKey, { value: JSON.stringify(freshData), expiresAt: Date.now() + ttlSec * 1000 });
+      const isFailedPayload =
+        !freshData ||
+        typeof freshData !== 'object' ||
+        (freshData as any).api_central?.success === false ||
+        (freshData as any).success === false;
+      if (!isFailedPayload) {
+        localMemoryCache.set(cacheKey, { value: JSON.stringify(freshData), expiresAt: Date.now() + ttlSec * 1000 });
+      }
       return {
         data: freshData,
         origemFonte: 'FONTE_EXTERNA',

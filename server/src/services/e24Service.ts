@@ -343,8 +343,13 @@ async function consultarHistoricoApiExterna(placaLimpa: string): Promise<{
       });
 
       const data = response.data;
-      if (!data || data.success === false || data.error) {
-        const errMsg = data?.message || data?.error || 'Falha ao consultar histórico de proprietários.';
+      if (!data || data.api_central?.success === false || data.success === false || data.error) {
+        const errMsg =
+          data?.message ||
+          data?.api_central?.message ||
+          data?.error ||
+          data?.api_central?.error ||
+          'Falha ao consultar histórico de proprietários.';
         throw new Error(errMsg);
       }
       return data;
