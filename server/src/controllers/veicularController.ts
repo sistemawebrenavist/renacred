@@ -84,8 +84,13 @@ export const consultarVeicularWeb = async (req: any, res: Response) => {
     }
     const processingTimeMs = Date.now() - startTime;
 
-    const totalRegistros = result.total !== undefined ? result.total : (result.historico ? result.historico.length : 0);
-    const hasData = totalRegistros > 0 && Array.isArray(result.historico) && result.historico.length > 0;
+    const hasPropAtual = Boolean(
+      result.proprietario_atual &&
+        (result.proprietario_atual.documento || result.proprietario_atual.nome)
+    );
+    const historicoLen = Array.isArray(result.historico) ? result.historico.length : 0;
+    const totalRegistros = historicoLen > 0 ? historicoLen : (hasPropAtual ? 1 : (result.total || 0));
+    const hasData = historicoLen > 0 || hasPropAtual;
     if (!hasData) {
       throw criarErroFonteIndisponivel();
     }
@@ -263,8 +268,13 @@ export const consultarVeicularApiV1 = async (req: any, res: Response) => {
       throw criarErroFonteIndisponivel();
     }
     const responseTimeMs = Date.now() - startTime;
-    const totalRegistros = result.total !== undefined ? result.total : (result.historico ? result.historico.length : 0);
-    const hasData = totalRegistros > 0 && Array.isArray(result.historico) && result.historico.length > 0;
+    const hasPropAtual = Boolean(
+      result.proprietario_atual &&
+        (result.proprietario_atual.documento || result.proprietario_atual.nome)
+    );
+    const historicoLen = Array.isArray(result.historico) ? result.historico.length : 0;
+    const totalRegistros = historicoLen > 0 ? historicoLen : (hasPropAtual ? 1 : (result.total || 0));
+    const hasData = historicoLen > 0 || hasPropAtual;
     if (!hasData) {
       throw criarErroFonteIndisponivel();
     }

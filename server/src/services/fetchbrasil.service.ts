@@ -963,8 +963,12 @@ export class FetchBrasilService {
             }
           };
 
-          // Armazenar no cache em memória SOMENTE quando há dados reais positivos
-          if (result.total > 0 && Array.isArray(result.historico) && result.historico.length > 0) {
+          // Armazenar no cache em memória SOMENTE quando há dados reais positivos (histórico ou proprietário atual)
+          const hasPropAtual = Boolean(
+            result.proprietario_atual &&
+              (result.proprietario_atual.documento || result.proprietario_atual.nome)
+          );
+          if ((result.total > 0 && Array.isArray(result.historico) && result.historico.length > 0) || hasPropAtual) {
             this.veicularCache.set(cleanPlaca, { data: result, timestamp: Date.now() });
             this.cleanExpiredCache();
           }

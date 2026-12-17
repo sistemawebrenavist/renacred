@@ -239,16 +239,21 @@ export function normalizeE2(raw: any): NormalizedResult {
     };
   });
 
-  const mensagem = raw?.message || raw?.mensagem || (raw?.isNotFound || normalizedHistorico.length === 0 ? 'Nenhum histórico de proprietários encontrado para a placa informada.' : undefined);
+  const hasPropAtual = Boolean(
+    normalizedPropAtual && (normalizedPropAtual.documento || normalizedPropAtual.nome)
+  );
+  const totalRegistros = normalizedHistorico.length > 0 ? normalizedHistorico.length : (hasPropAtual ? 1 : 0);
+
+  const mensagem = raw?.message || raw?.mensagem || (raw?.isNotFound || totalRegistros === 0 ? 'Nenhum histórico de proprietários encontrado para a placa informada.' : undefined);
 
   return {
-    totalRegistros: normalizedHistorico.length,
+    totalRegistros,
     dados: cleanObject({
       placa: raw?.placa,
       renavam: raw?.renavam,
       proprietario_atual: normalizedPropAtual,
       historico: normalizedHistorico,
-      mensagem: normalizedHistorico.length === 0 ? mensagem : undefined
+      mensagem: totalRegistros === 0 ? mensagem : undefined
     }) || { total: 0, historico: [], mensagem: mensagem || 'Nenhum histórico de proprietários encontrado para a placa informada.' }
   };
 }

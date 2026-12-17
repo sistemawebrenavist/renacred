@@ -62,7 +62,7 @@ function classifyFailureReason(q: any, productCode: string, targetProducts: Set<
       resData?.proprietario_atual &&
         (resData.proprietario_atual.documento || resData.proprietario_atual.nome)
     );
-    if ((q.totalDeclaracoes || 0) === 0 || (historico.length === 0 && !hasPropAtual)) {
+    if (historico.length === 0 && !hasPropAtual) {
       return 'E2 sem proprietários localizados (0 registros)';
     }
   }

@@ -195,7 +195,62 @@ async function runTests() {
     console.log('✅ Teste 7: E2 faz fallback automático quando primário falha e retorna sucesso via contingência.');
   }
 
-  console.log('\n🎉 TODOS OS 7 TESTES UNITÁRIOS PASSARAM COM SUCESSO!');
+  // 6. Teste E2 (caso real STT7C77): total=0, historico=[], mas proprietario_atual preenchido -> DEVE retornar totalRegistros=1 e cachear
+  {
+    sharedFetchBrasilCache.clearLocalCacheForTests();
+    const svc = new FetchBrasilService();
+    (svc as any).buscarE2BaseInterna = async () => null;
+
+    let externalCalls = 0;
+    (svc as any).client = {
+      get: async (_url: string, opts: any) => {
+        externalCalls += 1;
+        const apiKey = `${opts.params.api}${opts.params.combaseem ? ':' + opts.params.combaseem : ''}`;
+        if (apiKey === 'historico_proprietario') {
+          const err: any = new Error('Request failed with status code 503');
+          err.response = { status: 503, data: { message: 'Historico de proprietarios indisponivel no momento' } };
+          throw err;
+        }
+        return {
+          status: 200,
+          data: {
+            placa: 'STT7C77',
+            total: 0,
+            message: null,
+            renavam: '01373385747',
+            success: true,
+            historico: [],
+            consulta_em: '2026-12-17T15:06:12-03:00',
+            proprietario_atual: {
+              uf: null,
+              nome: 'DUO SP COMERCIO DE VEICULOS LTDA',
+              tipo: 'Pessoa juridica',
+              evento: null,
+              documento: '38.052.083/0001-35',
+              municipio: null,
+            },
+          },
+        };
+      },
+    };
+
+    const res1 = await svc.consultarProdutoComContingencia('E2', 'STT7C77');
+    assert.strictEqual(res1.normalized.totalRegistros, 1, 'Deve contar proprietario_atual como totalRegistros=1');
+    assert.strictEqual(
+      res1.normalized.dados.proprietario_atual.nome,
+      'DUO SP COMERCIO DE VEICULOS LTDA',
+      'Deve preservar proprietario_atual'
+    );
+    const callsAfterFirst = externalCalls;
+
+    // Segunda chamada imediata deve bater no cache em memória (0 chamadas externas extras)
+    const res2 = await svc.consultarProdutoComContingencia('E2', 'STT7C77');
+    assert.strictEqual(res2.processingTimeMs, 0, 'Segunda chamada deve responder em 0ms via cache');
+    assert.strictEqual(externalCalls, callsAfterFirst, 'Segunda chamada não deve acionar FetchBrasil novamente');
+    console.log('✅ Teste 8: Caso STT7C77 (historico=[], proprietario_atual preenchido) retorna sucesso (totalRegistros=1) e ativa cache.');
+  }
+
+  console.log('\n🎉 TODOS OS 8 TESTES UNITÁRIOS PASSARAM COM SUCESSO!');
 }
 
 runTests().catch((err) => {
